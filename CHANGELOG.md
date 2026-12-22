@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-22
 
 ### Overlay
 - **Align by structure**, for proteins that fold alike but whose sequences no
@@ -21,6 +21,12 @@
 - Console: `overlay 1MBN by structure chain A on B`, and `align by sequence`
   for the overlay shown; `color pair #336699 #ffcc00`. A script now carries
   on after an `overlay`.
+
+### Fixes
+- **Cancelling a film no longer deletes files.** Cancelling PNG frames
+  removed the whole folder they were going to, whatever else was in it, and
+  a GIF, MP4, WebM or ProRes film lost the earlier one of its name. A film
+  now takes its place only once it is whole.
 
 ## 0.5.2 — 2026-11-23
 
