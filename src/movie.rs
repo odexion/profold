@@ -1799,9 +1799,9 @@ struct Pngs {
 }
 
 impl Pngs {
-    /// Frames go in a folder made at `path`, each named after it.
-    fn new(path: &Path) -> Result<Self> {
-        let dir = path.with_extension("");
+    /// Frames go in a folder made at `dir`, each named after it.
+    fn new(dir: &Path) -> Result<Self> {
+        let dir = dir.to_path_buf();
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("could not make {}", dir.display()))?;
         let stem = dir
@@ -1987,8 +1987,82 @@ pub struct Progress {
     pub cancel: AtomicBool,
 }
 
-/// Draw every shot and write the film to `path`. Stops early, and removes
-/// what was written, when cancelled.
+/// A folder of our own that a film is made in before it goes where it was
+/// asked for, so what is already there stays until the film is whole. It
+/// goes again when dropped, unless a finished film could not leave it.
+struct Staging {
+    dir: PathBuf,
+    keep: bool,
+}
+
+impl Staging {
+    /// One in `folder`, so the film moves out of it by renaming.
+    fn new(folder: &Path) -> Result<Self> {
+        for n in 0.. {
+            let dir = folder.join(format!(".profold-film-{}-{n}", std::process::id()));
+            // Fails where there is one already, so it is only ever ours.
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Staging { dir, keep: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("could not write in {}", folder.display()))
+                }
+            }
+        }
+        unreachable!("some name is free")
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Move the frames in `made` into the folder `target`, over any of the same
+/// name, which go to `aside`. If one will not go, all is put back.
+fn move_frames(made: &Path, target: &Path, aside: &Path) -> std::io::Result<()> {
+    use std::fs::rename;
+    std::fs::create_dir(aside)?;
+    let mut names = std::fs::read_dir(made)?
+        .map(|e| Ok(e?.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
+    let place = |name: &std::ffi::OsStr| -> std::io::Result<()> {
+        let (new, dest, old) = (made.join(name), target.join(name), aside.join(name));
+        if dest.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "{} is a folder",
+                dest.display()
+            )));
+        }
+        match rename(&dest, &old) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        rename(&new, &dest).inspect_err(|_| {
+            let _ = rename(&old, &dest);
+        })
+    };
+    for (i, name) in names.iter().enumerate() {
+        if let Err(e) = place(name) {
+            for name in names[..i].iter().rev() {
+                let dest = target.join(name);
+                if rename(&dest, made.join(name)).is_ok() {
+                    let _ = rename(aside.join(name), &dest);
+                }
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Draw every shot and write the film to `path`. When cancelled or failed
+/// it stops early and leaves what was at `path` as it was.
 pub fn export(job: &Job, path: &Path, progress: &Progress) -> Result<PathBuf> {
     let o = &job.options;
     if o.format.needs_ffmpeg() && ffmpeg().is_none() {
@@ -1998,21 +2072,50 @@ pub fn export(job: &Job, path: &Path, progress: &Progress) -> Result<PathBuf> {
         );
     }
     let path = match o.format {
-        Format::Png => path.with_extension(""),
+        // Twice: `a.b.png` has always made the folder `a`.
+        Format::Png => path.with_extension("").with_extension(""),
         f => path.with_extension(f.extension()),
     };
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("{} is not a name for a film", path.display()))?;
+    // A link stays one: what it points to is replaced.
+    let target = if path.is_symlink() {
+        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+    } else {
+        path.clone()
+    };
+    let folder = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut staging = if o.format == Format::Png {
+        if target.is_dir() {
+            Staging::new(&target)?
+        } else if target.exists() {
+            bail!("could not make {}: a file has that name", target.display());
+        } else {
+            std::fs::create_dir_all(folder)
+                .with_context(|| format!("could not make {}", folder.display()))?;
+            Staging::new(folder)?
+        }
+    } else {
+        if target.exists() {
+            // Told now rather than once the film is made.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .with_context(|| format!("could not write {}", target.display()))?;
+        }
+        Staging::new(folder)?
+    };
+    let made = staging.dir.join(name);
     let (width, height) = o.output_size(job.view);
     progress.total.store(job.shots.len(), Ordering::Relaxed);
-    let mut out = sink(o, &path, width, height)?;
+    let mut out = sink(o, &made, width, height)?;
     let mut drawer = Drawer::new(job);
     for i in 0..job.shots.len() {
         if progress.cancel.load(Ordering::Relaxed) {
-            drop(out);
-            if o.format == Format::Png {
-                let _ = std::fs::remove_dir_all(&path);
-            } else {
-                let _ = std::fs::remove_file(&path);
-            }
             bail!("cancelled");
         }
         let pic = drawer.draw(i, width, height, o.supersample as usize);
@@ -2020,6 +2123,21 @@ pub fn export(job: &Job, path: &Path, progress: &Progress) -> Result<PathBuf> {
         progress.done.store(i + 1, Ordering::Relaxed);
     }
     out.finish()?;
+    let moved = if o.format == Format::Png && target.is_dir() {
+        move_frames(&made, &target, &staging.dir.join("replaced"))
+    } else {
+        std::fs::rename(&made, &target)
+    };
+    if let Err(e) = moved {
+        staging.keep = true;
+        return Err(e).with_context(|| {
+            format!(
+                "the film could not be put at {}; it is in {}",
+                target.display(),
+                staging.dir.display()
+            )
+        });
+    }
     Ok(path)
 }
 
@@ -2674,6 +2792,161 @@ mod tests {
             "{log}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A four-shot film, exported to `path` in `format`; with `cancel`,
+    /// stopped once its first frame is written.
+    fn film(path: &Path, format: Format, cancel: bool) -> Result<PathBuf> {
+        let melt = crate::samples::SAMPLES
+            .iter()
+            .find(|s| s.file.ends_with("lammpstrj.gz"))
+            .unwrap();
+        let s = crate::formats::load_bytes(melt.file, melt.bytes.to_vec()).unwrap();
+        let options = Options {
+            size: Size::Custom,
+            width: 32,
+            height: 32,
+            supersample: 1,
+            format,
+            last: 4,
+            ..Options::default()
+        };
+        let shots = plan(&options, &Camera::frame(&s), 0, s.frame_count(), None);
+        assert_eq!(shots.len(), 4);
+        let progress = Arc::new(Progress::default());
+        let (seen, started) = (progress.clone(), AtomicBool::new(false));
+        let job = Job {
+            structure: s,
+            build: Arc::new(move |_| {
+                // Set while the second frame is drawn, the first written.
+                if cancel && started.swap(true, Ordering::Relaxed) {
+                    seen.cancel.store(true, Ordering::Relaxed);
+                }
+                Scene::default()
+            }),
+            style: Style::Soft,
+            page: [1.0; 3],
+            view: (32, 32),
+            shots,
+            options,
+            legend: None,
+            labels: Vec::new(),
+        };
+        let result = export(&job, path, &progress);
+        if cancel {
+            assert_eq!(progress.done.load(Ordering::Relaxed), 2);
+        }
+        result
+    }
+
+    /// An empty folder for a test, and every name in one, hidden ones too.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("profold-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const FRAMES: [&str; 4] = [
+        "melt-frames_00001.png",
+        "melt-frames_00002.png",
+        "melt-frames_00003.png",
+        "melt-frames_00004.png",
+    ];
+
+    #[test]
+    fn cancelling_frames_leaves_what_was_in_the_folder() {
+        let dir = scratch("cancel-into");
+        let folder = dir.join("melt-frames");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("notes.txt"), "mine").unwrap();
+        // An earlier film's frame, of a name this one would use.
+        std::fs::write(folder.join(FRAMES[0]), "earlier").unwrap();
+        let e = film(&folder, Format::Png, true).unwrap_err();
+        // The dialog looks for this word.
+        assert_eq!(e.to_string(), "cancelled");
+        assert_eq!(names(&dir), ["melt-frames"]);
+        assert_eq!(names(&folder), [FRAMES[0], "notes.txt"]);
+        assert_eq!(std::fs::read(folder.join("notes.txt")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(folder.join(FRAMES[0])).unwrap(), b"earlier");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_into_a_new_folder_leaves_nothing() {
+        let dir = scratch("cancel-new");
+        assert!(film(&dir.join("melt-frames"), Format::Png, true).is_err());
+        assert!(names(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_single_file_keeps_the_earlier_film() {
+        let dir = scratch("cancel-file");
+        let mut formats = vec![Format::Gif];
+        if ffmpeg().is_some() && h264_encoder().is_some() {
+            formats.push(Format::Mp4);
+        }
+        for format in formats {
+            let path = dir.join("melt").with_extension(format.extension());
+            assert!(film(&path, format, true).is_err());
+            assert!(names(&dir).is_empty());
+            std::fs::write(&path, "earlier").unwrap();
+            assert!(film(&path, format, true).is_err());
+            assert_eq!(names(&dir).len(), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), b"earlier");
+            // Let run, it takes the earlier one's place.
+            assert_eq!(film(&path, format, false).unwrap(), path);
+            assert_eq!(names(&dir).len(), 1);
+            assert!(std::fs::read(&path).unwrap().len() > 100);
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frames_go_into_a_new_folder_or_over_an_earlier_film() {
+        let dir = scratch("frames");
+        let folder = dir.join("melt-frames");
+        assert_eq!(film(&folder, Format::Png, false).unwrap(), folder);
+        assert_eq!(names(&dir), ["melt-frames"]);
+        assert_eq!(names(&folder), FRAMES);
+        std::fs::write(folder.join("notes.txt"), "mine").unwrap();
+        std::fs::write(folder.join(FRAMES[1]), "earlier").unwrap();
+        film(&folder, Format::Png, false).unwrap();
+        assert_eq!(names(&folder)[..4], FRAMES);
+        assert_eq!(names(&folder)[4..], ["notes.txt"]);
+        for f in FRAMES {
+            assert_eq!(image::open(folder.join(f)).unwrap().width(), 32);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frames_that_cannot_be_moved_in_lose_nothing() {
+        let dir = scratch("stuck");
+        let folder = dir.join("melt-frames");
+        // The third frame's name is taken by a folder.
+        std::fs::create_dir_all(folder.join(FRAMES[2])).unwrap();
+        std::fs::write(folder.join(FRAMES[0]), "earlier").unwrap();
+        let e = film(&folder, Format::Png, false).unwrap_err();
+        assert_eq!(std::fs::read(folder.join(FRAMES[0])).unwrap(), b"earlier");
+        assert!(!folder.join(FRAMES[1]).exists());
+        // The new film is whole, and the message says where.
+        let staged = names(&folder)[0].clone();
+        assert!(staged.starts_with(".profold-film-"));
+        assert!(e.to_string().contains(&staged), "{e}");
+        assert_eq!(names(&folder.join(staged).join("melt-frames")), FRAMES);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
