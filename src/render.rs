@@ -596,6 +596,64 @@ impl Palette {
             _ => self.ramp(ORDER[i % 8] as f32 / 7.0),
         }
     }
+
+    /// The two colours that tell a pair of overlaid structures apart. The
+    /// classic palette keeps the slate and orange they have always had; any
+    /// other gives the two of its colours that look the most different, of
+    /// those neither too dark nor too pale to stand out on either page. The
+    /// darker is the reference's.
+    pub fn pair(self) -> [[f32; 3]; 2] {
+        if self == Palette::Spectrum {
+            return [crate::align::REFERENCE_TINT, crate::align::PREDICTION_TINT];
+        }
+        let colors: Vec<([f32; 3], [f32; 3])> = (0..8)
+            .map(|i| self.chain(i))
+            .chain((0..=16).map(|i| self.ramp(i as f32 / 16.0)))
+            .map(|c| (c, lab(c)))
+            .filter(|(_, l)| (35.0..=80.0).contains(&l[0]))
+            .collect();
+        let mut best = (
+            0.0,
+            [crate::align::REFERENCE_TINT, crate::align::PREDICTION_TINT],
+        );
+        for (i, a) in colors.iter().enumerate() {
+            for b in &colors[i + 1..] {
+                let apart = lab_distance(a.1, b.1);
+                if apart > best.0 {
+                    let (dark, pale) = if a.1[0] <= b.1[0] { (a, b) } else { (b, a) };
+                    best = (apart, [dark.0, pale.0]);
+                }
+            }
+        }
+        best.1
+    }
+}
+
+/// An sRGB colour in CIELAB (D65), where distance is how different two
+/// colours look.
+fn lab(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c.map(|v| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let f = |t: f32| {
+        if t > 0.008856 {
+            t.cbrt()
+        } else {
+            7.787 * t + 16.0 / 116.0
+        }
+    };
+    let x = f((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505);
+    let y = f(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    let z = f((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089);
+    [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+}
+
+fn lab_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
 }
 
 /// Even stops along a ramp table.
@@ -3843,6 +3901,25 @@ mod tests {
         assert!(
             v[0].abs() < 1e-5 && (v[1] + 1.0).abs() < 1e-5 && v[2].abs() < 1e-5,
             "{v:?}"
+        );
+    }
+
+    #[test]
+    fn every_palette_tells_a_pair_apart_in_colours_of_its_own() {
+        // White, and a red with a known place in CIELAB.
+        assert!((lab([1.0; 3])[0] - 100.0).abs() < 0.1);
+        let red = lab([1.0, 0.0, 0.0]);
+        assert!(lab_distance(red, [53.24, 80.09, 67.20]) < 0.5, "{red:?}");
+
+        let pairs = Palette::ALL.map(Palette::pair);
+        for (i, (p, [a, b])) in Palette::ALL.iter().zip(pairs).enumerate() {
+            let apart = lab_distance(lab(a), lab(b));
+            assert!(apart > 38.0, "{} is {apart} apart", p.label());
+            assert!(!pairs[..i].contains(&[a, b]), "{} repeats", p.label());
+        }
+        assert_eq!(
+            Palette::Spectrum.pair(),
+            [crate::align::REFERENCE_TINT, crate::align::PREDICTION_TINT]
         );
     }
 

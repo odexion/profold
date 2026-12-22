@@ -330,6 +330,12 @@ impl Viewer {
                     high: crate::ui::app::figure(hi),
                 }
             }
+            Coloring::Pair if self.compare.is_some() => swatches(
+                "Structures",
+                (0..2)
+                    .filter_map(|w| Some((self.pair_color(w), self.shown(w)?.id.to_uppercase())))
+                    .collect(),
+            ),
             Coloring::Hydrophobic => Legend::Ramp {
                 title: "Hydrophobicity".into(),
                 colors: ramp(&|t| {

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Overlay
+- **Align by structure**, for proteins that fold alike but whose sequences no
+  longer show it. It follows the published TM-align method and reports the
+  TM-score by each chain's length, the pairs, RMSD and identity. Aligning by
+  sequence is still there, and still the default.
+- **An Overlay section in the panel**, first while two structures are laid
+  over each other: both structures with their colours, chains and whether
+  they show, the method, RMSD, residues paired, identity and TM-scores.
+- **Pair colours can be changed.** They follow the palette, and a click on a
+  structure's dot, in the panel or over the view, picks its own colour, which
+  a change of palette keeps. ↺ gives it back. Films' legends name the two.
+- **Choose the chains** on either side from menus in that section. Left to
+  itself, aligning by sequence pairs each chain with its counterpart, and by
+  structure the two chains most alike. No alignment runs across a chain's
+  end any more.
+- **The residues paired** are listed under *Paired residues* there.
+- Console: `overlay 1MBN by structure chain A on B`, and `align by sequence`
+  for the overlay shown; `color pair #336699 #ffcc00`. A script now carries
+  on after an `overlay`.
+
 ## 0.5.2 — 2026-11-23
 
 ### Viewing

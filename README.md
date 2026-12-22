@@ -326,8 +326,10 @@ Labels come from the picked atom's card, or from the console: `label resi 10-20`
 `label atoms name CA`, `label ligand "the drug"` and `label clear`.
 
 **Biological assemblies** are built from the deposited chains, and **Open ›
-Overlay** lays any structure over the one shown, paired by sequence alignment,
-with the RMSD and a deviation colouring. ⌘Z and ⇧⌘Z undo and redo how a
+Overlay** lays any structure over the one shown, with the RMSD and a deviation
+colouring. Residues are paired by sequence alignment, or by structure (after
+TM-align, with TM-scores) for relatives too distant for that. The panel
+has the figures, the method, the chains, the pairs and the two colours. ⌘Z and ⇧⌘Z undo and redo how a
 structure is shown.
 
 ## Opening files
@@ -595,6 +597,7 @@ cargo test --release readme_gallery -- --ignored
 | [`bonds.rs`](src/bonds.rs) | Bonds from distance, on a grid |
 | [`dssp.rs`](src/dssp.rs) | Secondary structure from backbone geometry |
 | [`align.rs`](src/align.rs) | Superposition and RMSD |
+| [`tmalign.rs`](src/tmalign.rs) | Aligning two chains by shape, and the TM-score |
 | [`assembly.rs`](src/assembly.rs) | Biological assemblies from the deposited chains and their symmetry |
 | [`select.rs`](src/select.rs) | The selection language |
 | [`measure.rs`](src/measure.rs), [`contacts.rs`](src/contacts.rs) | Distances, angles and dihedrals; a ligand's contacts |

@@ -29,6 +29,7 @@ mod select;
 mod settings;
 mod surface;
 mod theme;
+mod tmalign;
 mod trace;
 mod ui;
 mod update;

@@ -131,9 +131,19 @@ enum Pick {
     Chain(usize),
     /// A kind of ligand, by residue name.
     Ligand(String),
+    /// One of two overlaid structures, by `Target::which`, from its pill
+    /// over the view or from its row in the panel.
+    Pair(usize, PairAt),
     /// The film's background, and its writing.
     FilmBackground,
     FilmInk,
+}
+
+/// Where a structure's Pair colour is being picked, so that one picker opens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PairAt {
+    View,
+    Panel,
 }
 
 /// The colour a ligand takes when it is first given one: gold, which sits
@@ -418,6 +428,7 @@ struct ShownAs {
     measurements: Vec<Measurement>,
     chain_colors: Vec<Option<[f32; 3]>>,
     ligand_paint: Vec<(String, LigandPaint)>,
+    pair_colors: [Option<[f32; 3]>; 2],
 }
 
 /// Changes closer together than this are one step to undo, as a slider's
@@ -492,6 +503,10 @@ enum Dropdown {
     Film,
     /// Open, with the ways to lay a second structure over the first.
     Open,
+    /// How an overlay is aligned: the method, and each side's chain.
+    AlignBy,
+    AlignReference,
+    AlignMobile,
     Save,
     /// The viewport's own choices, folded into menus in a narrow window.
     Repr,
@@ -538,6 +553,19 @@ pub struct Viewer {
     /// The prediction laid over `structure`, when comparing.
     compare: Option<Arc<Structure>>,
     fit: Option<(f32, usize)>,
+    /// How the overlaid structure was aligned, when it was laid over by the
+    /// user rather than folded from the reference; and one being worked out.
+    alignment: Option<align::Overlay>,
+    pub(super) aligning: Option<Task<()>>,
+    /// Pair colours picked by hand, for the structure shown and the one laid
+    /// over it, in place of the palette's.
+    pair_colors: [Option<[f32; 3]>; 2],
+    /// How the next overlay pairs residues, and the chains asked for in the
+    /// console, of the structure laid over and the one under it.
+    pub(super) overlay_by: align::Method,
+    pub(super) overlay_chains: [Option<String>; 2],
+    /// Whether the residues paired are listed in the panel.
+    alignment_open: bool,
     show_reference: bool,
     show_prediction: bool,
     scene: Arc<Scene>,
@@ -859,6 +887,12 @@ impl Viewer {
             structure: None,
             compare: None,
             fit: None,
+            alignment: None,
+            aligning: None,
+            pair_colors: [None, None],
+            overlay_by: align::Method::default(),
+            overlay_chains: [None, None],
+            alignment_open: false,
             show_reference: true,
             show_prediction: true,
             scene: Arc::new(Scene::default()),
@@ -1165,6 +1199,9 @@ impl Viewer {
         self.structure = Some(Arc::new(structure));
         self.compare = None;
         self.fit = None;
+        self.alignment = None;
+        self.aligning = None;
+        self.pair_colors = [None, None];
         self.unwrapped_from = None;
         self.boundary = Boundary::default();
         self.labels.clear();
@@ -1185,15 +1222,13 @@ impl Viewer {
 
     fn show_comparison(
         &mut self,
-        mut reference: Structure,
-        mut prediction: Structure,
+        reference: Structure,
+        prediction: Structure,
         rmsd: f32,
         matched: usize,
         cx: &mut Context<Self>,
     ) {
         self.origin = None;
-        reference.tint = Some(align::REFERENCE_TINT);
-        prediction.tint = Some(align::PREDICTION_TINT);
         self.coloring = Coloring::Pair;
         self.camera = Camera {
             perspective: self.camera.perspective,
@@ -1202,6 +1237,9 @@ impl Viewer {
         self.structure = Some(Arc::new(reference));
         self.compare = Some(Arc::new(prediction));
         self.fit = Some((rmsd, matched));
+        self.alignment = None;
+        self.aligning = None;
+        self.pair_colors = [None, None];
         self.repr = Repr::Cartoon;
         self.stop_playing();
         self.show_reference = true;
@@ -1456,6 +1494,7 @@ impl Viewer {
             _ => 0.3,
         };
         self.refresh_layers();
+        self.tint_pair();
         let iso = self.iso_scene();
         let mut scene = Scene::default();
         let mut parts = [(0..0, 0..0), (0..0, 0..0)];
@@ -1499,6 +1538,45 @@ impl Viewer {
         self.base = Arc::new(scene);
         self.compose(cx);
         self.persist();
+    }
+
+    /// The Pair colour of one of two overlaid structures, by
+    /// `Target::which`: the one picked, or the palette's.
+    pub(super) fn pair_color(&self, which: usize) -> [f32; 3] {
+        self.pair_colors[which].unwrap_or(self.palette.pair()[which])
+    }
+
+    /// Give the two overlaid structures their Pair colours, which everything
+    /// that draws them reads off the structure.
+    fn tint_pair(&mut self) {
+        if self.compare.is_none() {
+            return;
+        }
+        let tints = [0, 1].map(|w| Some(self.pair_color(w)));
+        for (s, tint) in [&mut self.structure, &mut self.compare]
+            .into_iter()
+            .zip(tints)
+        {
+            if let Some(s) = s.as_mut().filter(|s| s.tint != tint) {
+                Arc::make_mut(s).tint = tint;
+            }
+        }
+    }
+
+    /// Colour an overlay by structure, in the colours given if any are.
+    /// False when nothing is overlaid.
+    pub(super) fn color_pair(
+        &mut self,
+        colors: Option<[Option<[f32; 3]>; 2]>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.compare.is_none() {
+            return false;
+        }
+        self.pair_colors = colors.unwrap_or(self.pair_colors);
+        self.coloring = Coloring::Pair;
+        self.rebuild(cx);
+        true
     }
 
     /// Find each layer's atoms in the structure shown, which a frame, an
@@ -1651,6 +1729,7 @@ impl Viewer {
             measurements: self.measurements.clone(),
             chain_colors: s.chains.iter().map(|c| c.color).collect(),
             ligand_paint,
+            pair_colors: self.pair_colors,
         })
     }
 
@@ -1709,6 +1788,7 @@ impl Viewer {
             })
             .collect();
         self.measurements = target.measurements.clone();
+        self.pair_colors = target.pair_colors;
         if let Some(s) = self.structure.as_mut() {
             let s = Arc::make_mut(s);
             for (c, color) in s.chains.iter_mut().zip(&target.chain_colors) {
@@ -2091,6 +2171,7 @@ impl Viewer {
             Err(e) => {
                 self.opening = None;
                 self.overlay_next = false;
+                self.overlay_chains = [None, None];
                 self.script.clear();
                 self.error = Some(format!("{e:#}").into());
                 cx.notify();
@@ -2098,31 +2179,156 @@ impl Viewer {
         }
     }
 
-    /// Lay a structure over the one shown, paired residue by residue where
-    /// their sequences align, and show the two as a comparison.
+    /// Lay a structure over the one shown, paired residue by residue, and
+    /// show the two as a comparison.
     fn overlay_with(&mut self, other: Structure, cx: &mut Context<Self>) {
-        let Some(shown) = self.structure.as_ref() else {
+        let Some(shown) = self.structure.clone() else {
             self.show(other, cx);
             return;
         };
-        let mut reference = Structure::clone(shown);
-        let mut mobile = other;
-        match align::superpose(&mut reference, &mut mobile) {
-            Ok(fit) => {
+        let chains = std::mem::take(&mut self.overlay_chains);
+        match self.overlay_options(&shown, &other, &chains) {
+            Ok(options) => self.align_onto(shown, Arc::new(other), options, false, cx),
+            Err(e) => {
+                self.script.clear();
+                self.error = Some(format!("{e:#}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// The chains named, of the structure laid over and the one under it,
+    /// found in the two.
+    fn overlay_options(
+        &self,
+        reference: &Structure,
+        mobile: &Structure,
+        [over, under]: &[Option<String>; 2],
+    ) -> anyhow::Result<align::Options> {
+        let find = |s: &Structure, name: &Option<String>| -> anyhow::Result<Option<usize>> {
+            let Some(name) = name else { return Ok(None) };
+            let names: Vec<String> = (0..s.chains.len())
+                .map(|c| align::chain_name(s, c))
+                .collect();
+            // Chain a and chain A can be two chains.
+            names
+                .iter()
+                .position(|n| n == name)
+                .or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(name)))
+                .map(Some)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{} has no chain {name}; it has {}", s.id, names.join(", "))
+                })
+        };
+        Ok(align::Options {
+            method: self.overlay_by,
+            reference: find(reference, under)?,
+            mobile: find(mobile, over)?,
+        })
+    }
+
+    /// Align the two structures shown again, by another method or by other
+    /// chains.
+    pub(super) fn realign(&mut self, options: align::Options, cx: &mut Context<Self>) {
+        self.overlay_by = options.method;
+        if let (Some(reference), Some(mobile), true) = (
+            self.structure.clone(),
+            self.compare.clone(),
+            self.alignment.is_some(),
+        ) {
+            self.align_onto(reference, mobile, options, true, cx);
+        }
+    }
+
+    /// Align the overlay shown again, by chains named in the console.
+    pub(super) fn realign_named(
+        &mut self,
+        chains: &[Option<String>; 2],
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let (Some(reference), Some(mobile), true) = (
+            self.structure.clone(),
+            self.compare.clone(),
+            self.alignment.is_some(),
+        ) else {
+            anyhow::bail!("nothing is overlaid; overlay <id or path> comes first");
+        };
+        let options = self.overlay_options(&reference, &mobile, chains)?;
+        self.align_onto(reference, mobile, options, true, cx);
+        Ok(())
+    }
+
+    /// Work out an alignment away from the window's thread, then show it.
+    /// `again` keeps the view and the colouring of the overlay on screen.
+    fn align_onto(
+        &mut self,
+        reference: Arc<Structure>,
+        mobile: Arc<Structure>,
+        options: align::Options,
+        again: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        self.stop_playing();
+        let work = cx.background_executor().spawn(async move {
+            let mut reference = Structure::clone(&reference);
+            let mut mobile = Structure::clone(&mobile);
+            align::overlay(&mut reference, &mut mobile, options).map(|fit| (reference, mobile, fit))
+        });
+        // Opening something else drops the task, and what comes of it.
+        self.aligning = Some(cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.aligned(result, again, cx));
+        }));
+        cx.notify();
+    }
+
+    fn aligned(
+        &mut self,
+        result: anyhow::Result<(Structure, Structure, align::Overlay)>,
+        again: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.aligning = None;
+        match result {
+            Ok((reference, mobile, fit)) => {
+                let tm = fit.tm.map_or(String::new(), |[a, b]| {
+                    format!(
+                        ", TM-score {a:.3} by {} and {b:.3} by {}",
+                        reference.id, mobile.id
+                    )
+                });
+                let (over, under) = paired_chains(&reference, &mobile, &fit.chains);
                 self.note(format!(
-                    "{} on {} · {:.2} Å over {} of {} paired, {}% identical",
+                    "{} {over} on {} {under} by {} · {:.2} Å over {} of {} paired, {}% identical{tm}",
                     mobile.id,
                     reference.id,
+                    fit.options.method.label(),
                     fit.rmsd,
                     fit.matched,
                     fit.aligned,
                     fit.identical * 100 / fit.aligned.max(1)
                 ));
                 let origin = self.origin.clone();
+                let was = (self.camera, self.coloring, self.repr);
+                let colors = self.pair_colors;
+                let drawn = (self.show_reference, self.show_prediction);
                 self.show_comparison(reference, mobile, fit.rmsd, fit.matched, cx);
                 self.origin = origin;
+                self.alignment = Some(fit);
+                if again {
+                    (self.camera, self.coloring, self.repr) = was;
+                    self.pair_colors = colors;
+                    (self.show_reference, self.show_prediction) = drawn;
+                    self.rebuild(cx);
+                }
+                let rest = std::mem::take(&mut self.script);
+                if !rest.is_empty() {
+                    self.run_script(rest, cx);
+                }
             }
             Err(e) => {
+                self.script.clear();
                 self.error = Some(format!("{e:#}").into());
                 cx.notify();
             }
@@ -2135,6 +2341,9 @@ impl Viewer {
             return;
         }
         self.fit = None;
+        self.alignment = None;
+        self.aligning = None;
+        self.pair_colors = [None, None];
         if let Some(s) = self.structure.as_mut() {
             let s = Arc::make_mut(s);
             s.tint = None;
@@ -2172,6 +2381,7 @@ impl Viewer {
             if let Some(path) = paths.into_iter().next() {
                 let _ = this.update(cx, |this, cx| {
                     this.overlay_next = true;
+                    this.overlay_chains = [None, None];
                     this.open_path(path, cx);
                 });
             }
@@ -2211,11 +2421,31 @@ impl Viewer {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open = None;
                     this.overlay_next = !this.overlay_next;
+                    this.overlay_chains = [None, None];
                     if this.overlay_next {
                         window.focus(&this.input.read(cx).focus_handle(cx));
                     }
                     cx.notify();
                 })),
+            )
+            .child(divide())
+            .children(
+                [align::Method::Sequence, align::Method::Structure].map(|m| {
+                    let id = match m {
+                        align::Method::Sequence => "overlay-by-sequence",
+                        align::Method::Structure => "overlay-by-structure",
+                    };
+                    item(
+                        id,
+                        format!("Align overlays by {}", m.label()),
+                        self.overlay_by == m,
+                    )
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.overlay_by = m;
+                        cx.notify();
+                    }))
+                }),
             )
             .when(comparing, |d| {
                 d.child(divide()).child(
@@ -2691,6 +2921,12 @@ impl Viewer {
                     None => LigandPaint::Solid(c),
                 });
                 self.set_ligand_paint(name, paint, cx)
+            }
+            // It shows when colouring by structure, so that is switched to.
+            Pick::Pair(which, _) => {
+                let mut colors = self.pair_colors;
+                colors[which] = color;
+                self.color_pair(Some(colors), cx);
             }
             Pick::FilmBackground => self.change(cx, |o| {
                 o.background = crate::movie::Background::Color(color.unwrap_or_else(theme::view))
@@ -3774,12 +4010,22 @@ impl Viewer {
             .into_iter()
             .filter(|(name, _)| s.ligand_paint.contains_key(name))
             .map(|(name, _)| name);
-        chains.chain(ligands).chain(elements).chain(kinds).collect()
+        let pair = [&self.structure, &self.compare]
+            .into_iter()
+            .zip(&self.pair_colors)
+            .filter(|(_, c)| self.compare.is_some() && c.is_some())
+            .filter_map(|(s, _)| Some(s.as_ref()?.id.to_uppercase()));
+        pair.chain(chains)
+            .chain(ligands)
+            .chain(elements)
+            .chain(kinds)
+            .collect()
     }
 
     /// Give every chain and species back the palette's colour.
     fn reset_colors(&mut self, cx: &mut Context<Self>) {
         self.kept = None;
+        self.pair_colors = [None, None];
         self.appearance.clear_colors();
         if let Some(s) = self.structure.as_mut() {
             Arc::make_mut(s).ligand_paint.clear();
@@ -5080,6 +5326,80 @@ pub(crate) fn swallow(_: &MouseDownEvent, _: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
+/// One line of an alignment menu: its id, what it says, whether it is the
+/// one in use, and what choosing it aligns by.
+type AlignChoice = (SharedString, String, bool, align::Options);
+
+/// The names of the chains paired: of the structure laid over, and of the
+/// one under it.
+fn paired_chains(
+    reference: &Structure,
+    mobile: &Structure,
+    chains: &[(usize, usize)],
+) -> (String, String) {
+    let over: Vec<String> = chains
+        .iter()
+        .map(|c| align::chain_name(mobile, c.1))
+        .collect();
+    let under: Vec<String> = chains
+        .iter()
+        .map(|c| align::chain_name(reference, c.0))
+        .collect();
+    (over.join(" "), under.join(" "))
+}
+
+/// Chain names said shortly, or counted where there are many.
+fn chain_words(names: &str) -> String {
+    match names.split(' ').count() {
+        1 => format!("chain {names}"),
+        n if n > 6 => format!("{n} chains"),
+        _ => format!("chains {names}"),
+    }
+}
+
+/// The columns of an alignment: a residue of each structure, or of one
+/// where the other has a gap. From the first pair of each pair of chains to
+/// its last, since what overhangs is in the sequence already.
+fn alignment_columns(
+    reference: &Structure,
+    mobile: &Structure,
+    fit: &align::Overlay,
+) -> Vec<((usize, usize), Vec<(Option<usize>, Option<usize>)>)> {
+    fit.chains
+        .iter()
+        .filter_map(|&(ca, cb)| {
+            let (a, b) = (reference.chains.get(ca)?, mobile.chains.get(cb)?);
+            let of = |s: &Structure, c: &crate::protein::Chain| -> Vec<usize> {
+                let traced = |r: &usize| s.residues.get(*r).is_some_and(|r| r.ca.is_some());
+                c.residues
+                    .iter()
+                    .map(|&r| r as usize)
+                    .filter(traced)
+                    .collect()
+            };
+            let (ra, rb) = (of(reference, a), of(mobile, b));
+            let place = |v: &[usize]| -> HashMap<usize, usize> {
+                v.iter().enumerate().map(|(k, &r)| (r, k)).collect()
+            };
+            let (pa, pb) = (place(&ra), place(&rb));
+            let mut columns = Vec::new();
+            let mut last: Option<(usize, usize)> = None;
+            for (x, y) in &fit.pairs {
+                let (Some(&i), Some(&j)) = (pa.get(x), pb.get(y)) else {
+                    continue;
+                };
+                if let Some((li, lj)) = last {
+                    columns.extend(ra[li + 1..i].iter().map(|&r| (Some(r), None)));
+                    columns.extend(rb[lj + 1..j].iter().map(|&r| (None, Some(r))));
+                }
+                columns.push((Some(*x), Some(*y)));
+                last = Some((i, j));
+            }
+            Some(((ca, cb), columns))
+        })
+        .collect()
+}
+
 /// One line of a menu: a name, a tick when it is the one in use.
 pub(crate) fn item(
     id: impl Into<gpui::ElementId>,
@@ -5149,39 +5469,6 @@ fn swatch(c: [f32; 3]) -> gpui::Rgba {
         b: c[2],
         a: 1.0,
     }
-}
-
-/// A pill with the structure's own colour beside it, used to show and hide
-/// each half of a comparison.
-fn dot_pill(
-    id: &'static str,
-    color: [f32; 3],
-    label: String,
-    on: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .px(px(9.))
-        .py(px(3.))
-        .rounded(px(5.))
-        .cursor_pointer()
-        .when(on, |d| d.bg(theme::sunken()))
-        .child(
-            div()
-                .size(px(7.))
-                .rounded_full()
-                .bg(swatch(color))
-                .when(!on, |d| d.opacity(0.28)),
-        )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(if on { theme::text() } else { theme::faint() })
-                .child(label),
-        )
 }
 
 /// A palette is shown as its own ramp, beside its name in the menu.
@@ -6360,6 +6647,7 @@ impl Viewer {
             Pick::Chain(_) => "chain-unpick",
             Pick::Ligand(_) => "ligand-unpick",
             Pick::Species(_) => "species-unpick",
+            Pick::Pair(..) => "pair-unpick",
             Pick::FilmBackground | Pick::FilmInk => "film-unpick",
         };
         let button = div()
@@ -7256,11 +7544,79 @@ impl Viewer {
 
     /// The comparison sits over the viewport rather than in the sidebar: it
     /// describes what is on screen, and both halves can be switched off there.
-    fn comparison(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (rmsd, matched) = self.fit?;
+    fn comparison(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let Some((rmsd, matched)) = self.fit else {
+            // The first overlay, on its way.
+            return self.aligning.is_some().then(|| {
+                div()
+                    .absolute()
+                    .top(px(56.))
+                    .left(px(20.))
+                    .text_size(px(11.))
+                    .text_color(theme::muted())
+                    .child(format!("Aligning by {}…", self.overlay_by.label()))
+                    .into_any_element()
+            });
+        };
         let reference = self.structure.as_ref()?;
         let prediction = self.compare.as_ref()?;
 
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .p(px(3.))
+                    .rounded(px(8.))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .shadow_sm()
+                    .child(self.pair_pill(0, reference.id.to_uppercase(), cx))
+                    .child(self.pair_pill(
+                        1,
+                        format!("{} {}", prediction.source.label(), prediction.id),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_family(theme::MONO)
+                            .text_size(px(13.))
+                            .text_color(theme::ink())
+                            .child(format!("{rmsd:.2} Å")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme::muted())
+                            .child(format!("Cα RMSD · {matched} residues")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("comparison-close")
+                    .debug_selector(|| "comparison-close".into())
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .text_size(px(12.))
+                    .text_color(theme::faint())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::sunken()).text_color(theme::ink()))
+                    .child("×")
+                    .tooltip(|_, cx| cx.new(|_| Tip("Show the reference only".into())).into())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| this.remove_overlay(cx))),
+            );
         Some(
             div()
                 .absolute()
@@ -7268,79 +7624,477 @@ impl Viewer {
                 .top(px(56.))
                 .left(px(20.))
                 .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .p(px(3.))
-                        .rounded(px(8.))
-                        .bg(theme::surface())
-                        .border_1()
-                        .border_color(theme::border())
-                        .shadow_sm()
-                        .child(
-                            dot_pill(
-                                "show-ref",
-                                align::REFERENCE_TINT,
-                                reference.id.to_uppercase(),
-                                self.show_reference,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_reference = !this.show_reference;
-                                this.rebuild(cx);
-                            })),
-                        )
-                        .child(
-                            dot_pill(
-                                "show-pred",
-                                align::PREDICTION_TINT,
-                                format!("{} {}", prediction.source.label(), prediction.id),
-                                self.show_prediction,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_prediction = !this.show_prediction;
-                                this.rebuild(cx);
-                            })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .font_family(theme::MONO)
-                                .text_size(px(13.))
-                                .text_color(theme::ink())
-                                .child(format!("{rmsd:.2} Å")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(theme::muted())
-                                .child(format!("Cα RMSD · {matched} residues")),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("comparison-close")
-                        .debug_selector(|| "comparison-close".into())
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .text_size(px(12.))
-                        .text_color(theme::faint())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme::sunken()).text_color(theme::ink()))
-                        .child("×")
-                        .tooltip(|_, cx| cx.new(|_| Tip("Show the reference only".into())).into())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| this.remove_overlay(cx))),
-                ),
+                .flex_col()
+                .gap(px(6.))
+                .child(row)
+                .children(self.alignment_line())
+                .into_any_element(),
         )
+    }
+
+    /// One of the pair over the viewport: a dot that opens its colour, and
+    /// a name that shows and hides it.
+    fn pair_pill(&self, which: usize, label: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = [self.show_reference, self.show_prediction][which];
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .when(on, |d| d.bg(theme::sunken()))
+            .child(self.pair_dot(which, PairAt::View, on, cx))
+            .child(
+                div()
+                    .id(("show-pair", which))
+                    .debug_selector(move || format!("show-pair-{which}"))
+                    .pr(px(9.))
+                    .py(px(3.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(if on { theme::text() } else { theme::faint() })
+                    .child(label)
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| Tip(if on { "Hide" } else { "Show" }.into()))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_shown(which, cx))),
+            )
+    }
+
+    /// Show or hide one of two overlaid structures.
+    fn toggle_shown(&mut self, which: usize, cx: &mut Context<Self>) {
+        let on = match which {
+            0 => &mut self.show_reference,
+            _ => &mut self.show_prediction,
+        };
+        *on = !*on;
+        self.rebuild(cx);
+    }
+
+    /// The dot of one of two overlaid structures, in its Pair colour, and
+    /// the picker it opens.
+    fn pair_dot(
+        &self,
+        which: usize,
+        at: PairAt,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pick = Pick::Pair(which, at);
+        let picking = self.picking.as_ref() == Some(&pick);
+        let name = [&self.structure, &self.compare][which]
+            .as_ref()
+            .map(|s| s.id.to_uppercase())
+            .unwrap_or_default();
+        let id = match at {
+            PairAt::View => "pill-dot",
+            PairAt::Panel => "pair-dot",
+        };
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                div()
+                    .id((id, which))
+                    .debug_selector(move || format!("{id}-{which}"))
+                    .px(px(6.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme::border()))
+                    .child(
+                        div()
+                            .size(px(9.))
+                            .rounded_full()
+                            .bg(swatch(self.pair_color(which)))
+                            .when(!on, |d| d.opacity(0.28)),
+                    )
+                    .tooltip(|_, cx| cx.new(|_| Tip("Choose a colour".into())).into())
+                    .on_mouse_down(MouseButton::Left, swallow)
+                    .on_click(cx.listener({
+                        let pick = pick.clone();
+                        move |this, _, _, cx| {
+                            this.picking = Some(pick.clone());
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(picking, |d| {
+                d.child(
+                    deferred(self.color_picker(
+                        pick,
+                        clip(&name, 20),
+                        self.palette.pair()[which],
+                        self.pair_colors[which],
+                        cx,
+                    ))
+                    .with_priority(3),
+                )
+            })
+    }
+
+    /// How the overlay was aligned, in a line under its pills. The panel
+    /// says the rest, and changes it.
+    fn alignment_line(&self) -> Option<impl IntoElement> {
+        let fit = self.alignment.as_ref()?;
+        let (reference, mobile) = (self.structure.as_ref()?, self.compare.as_ref()?);
+        let (over, under) = paired_chains(reference, mobile, &fit.chains);
+        let text = if self.aligning.is_some() {
+            "Aligning…".to_string()
+        } else {
+            format!(
+                "By {} · {} {} on {} {}",
+                fit.options.method.label(),
+                clip(&mobile.id.to_uppercase(), 20),
+                chain_words(&over),
+                clip(&reference.id.to_uppercase(), 20),
+                chain_words(&under)
+            )
+        };
+        Some(
+            div()
+                .pl(px(5.))
+                .text_size(px(10.))
+                .text_color(theme::muted())
+                .child(text),
+        )
+    }
+
+    /// The menus that align the overlay another way: the method, and the
+    /// chain of the structure shown and of the one laid over it.
+    fn alignment_menus(&self, cx: &mut Context<Self>) -> Option<[gpui::AnyElement; 3]> {
+        let fit = self.alignment.as_ref()?;
+        let (reference, mobile) = (self.structure.as_ref()?, self.compare.as_ref()?);
+        let now = fit.options;
+        let (over, under) = paired_chains(reference, mobile, &fit.chains);
+
+        let methods = [align::Method::Sequence, align::Method::Structure]
+            .map(|m| {
+                let id = match m {
+                    align::Method::Sequence => "align-by-sequence",
+                    align::Method::Structure => "align-by-structure",
+                };
+                (id.into(), format!("By {}", m.label()), now.method == m, {
+                    align::Options { method: m, ..now }
+                })
+            })
+            .into();
+        let automatic = match now.method {
+            align::Method::Sequence => "Automatic: all that match",
+            align::Method::Structure => "Automatic: the most alike",
+        };
+        let chains = |s: &Structure,
+                      side: &str,
+                      chosen: Option<usize>,
+                      with: &dyn Fn(Option<usize>) -> align::Options| {
+            let mut out: Vec<AlignChoice> = vec![(
+                format!("align-{side}-auto").into(),
+                automatic.to_string(),
+                chosen.is_none(),
+                with(None),
+            )];
+            out.extend((0..s.chains.len()).filter_map(|c| {
+                let n = align::traced(s, c).len();
+                (n >= now.method.shortest()).then(|| {
+                    (
+                        format!("align-{side}-{c}").into(),
+                        format!("Chain {} · {n} aa", align::chain_name(s, c)),
+                        chosen == Some(c),
+                        with(Some(c)),
+                    )
+                })
+            }));
+            out
+        };
+        let mobiles = chains(mobile, "mobile", now.mobile, &|c| align::Options {
+            mobile: c,
+            ..now
+        });
+        let references = chains(reference, "reference", now.reference, &|c| align::Options {
+            reference: c,
+            ..now
+        });
+
+        let capital = |t: String| {
+            let mut c = t.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                .unwrap_or_default()
+        };
+        Some([
+            self.align_menu(
+                Dropdown::AlignBy,
+                "align-by",
+                format!("By {}", now.method.label()),
+                methods,
+                cx,
+            )
+            .into_any_element(),
+            self.align_menu(
+                Dropdown::AlignReference,
+                "align-reference",
+                capital(chain_words(&under)),
+                references,
+                cx,
+            )
+            .into_any_element(),
+            self.align_menu(
+                Dropdown::AlignMobile,
+                "align-mobile",
+                capital(chain_words(&over)),
+                mobiles,
+                cx,
+            )
+            .into_any_element(),
+        ])
+    }
+
+    /// What is overlaid and how well it fits, first in the panel while two
+    /// structures are compared: each with its colour, its chain and whether
+    /// it shows, then the method and the figures, then the pairs.
+    fn overlay_section(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (rmsd, matched) = self.fit?;
+        let (reference, mobile) = (self.structure.as_ref()?, self.compare.as_ref()?);
+        let (by, chains) = match self.alignment_menus(cx) {
+            Some([by, under, over]) => (Some(by), [Some(under), Some(over)]),
+            None => (None, [None, None]),
+        };
+        let shown = [self.show_reference, self.show_prediction];
+        let rows: Vec<_> = [reference, mobile]
+            .into_iter()
+            .zip(chains)
+            .enumerate()
+            .map(|(which, (s, chain))| {
+                let on = shown[which];
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.pair_dot(which, PairAt::Panel, on, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(if on { theme::ink() } else { theme::faint() })
+                                    .child(clip(&s.id.to_uppercase(), 22)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(theme::faint())
+                                    .child(["Reference", "Laid over it"][which]),
+                            ),
+                    )
+                    .children(chain)
+                    .child(
+                        div()
+                            .id(("panel-show", which))
+                            .debug_selector(move || format!("panel-show-{which}"))
+                            .w(px(36.))
+                            .py(px(2.))
+                            .flex()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_size(px(10.))
+                            .text_color(theme::muted())
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme::sunken()).text_color(theme::text()))
+                            .child(if on { "Hide" } else { "Show" })
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_shown(which, cx)),
+                            ),
+                    )
+                    .when(self.pair_colors[which].is_some(), |d| {
+                        d.child(self.unpick(which, Pick::Pair(which, PairAt::Panel), cx))
+                    })
+            })
+            .collect();
+
+        let method = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(key("aligned"))
+            .child(by.unwrap_or_else(|| {
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::ink())
+                    .child("Residue by residue")
+                    .into_any_element()
+            }));
+        let mut facts = vec![spec("Cα RMSD", format!("{rmsd:.2} Å"), false).into_any_element()];
+        let mut hint = None;
+        match &self.alignment {
+            Some(fit) => {
+                let percent = fit.identical * 100 / fit.aligned.max(1);
+                // By structure, every pair that is reported is kept.
+                facts.push(
+                    spec(
+                        "residues",
+                        if fit.tm.is_some() {
+                            format!("{} paired", thousands(fit.aligned))
+                        } else {
+                            format!(
+                                "{} kept of {} paired",
+                                thousands(matched),
+                                thousands(fit.aligned)
+                            )
+                        },
+                        false,
+                    )
+                    .into_any_element(),
+                );
+                facts.push(
+                    spec(
+                        "identical",
+                        format!("{} · {percent}%", thousands(fit.identical)),
+                        false,
+                    )
+                    .into_any_element(),
+                );
+                if let Some(tm) = fit.tm {
+                    let tip: SharedString = "How alike the folds are, from 0 to 1, by the length of each chain. Above 0.5 is generally the same fold.".into();
+                    facts.push(
+                        div()
+                            .id("tm-score")
+                            .debug_selector(|| "tm-score".into())
+                            .child(spec(
+                                "TM-score",
+                                format!(
+                                    "{:.3} by {} · {:.3} by {}",
+                                    tm[0],
+                                    clip(&reference.id.to_uppercase(), 9),
+                                    tm[1],
+                                    clip(&mobile.id.to_uppercase(), 9)
+                                ),
+                                false,
+                            ))
+                            .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+                            .into_any_element(),
+                    );
+                } else if percent < 25 {
+                    hint = Some(
+                        "Few residues are the same, so this may not pair the right ones. Aligning by structure does not go by sequence.",
+                    );
+                }
+            }
+            None => facts.push(
+                spec("residues", format!("{} paired", thousands(matched)), false)
+                    .into_any_element(),
+            ),
+        }
+        Some(
+            div()
+                .debug_selector(|| "overlay-section".into())
+                .flex()
+                .flex_col()
+                .pt(px(15.))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .pb(px(7.))
+                        .child(key("overlay"))
+                        .when(self.aligning.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(theme::muted())
+                                    .child("Aligning…"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .pb(px(6.))
+                        .children(rows),
+                )
+                .child(method)
+                .children(facts)
+                .children(hint.map(|h| {
+                    div()
+                        .pt(px(6.))
+                        .text_size(px(10.))
+                        .line_height(px(15.))
+                        .text_color(theme::muted())
+                        .child(h)
+                }))
+                .children(self.alignment_view(cx))
+                .into_any_element(),
+        )
+    }
+
+    /// One of the alignment's choices: what it is now, and a menu under it.
+    fn align_menu(
+        &self,
+        which: Dropdown,
+        id: &'static str,
+        label: String,
+        choices: Vec<AlignChoice>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.open == Some(which);
+        let list = menu(190.)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.open = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("align-choices")
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .children(choices.into_iter().map(|(id, text, chosen, options)| {
+                        let name = id.to_string();
+                        item(id, text, chosen)
+                            .flex_none()
+                            .debug_selector(move || name)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open = None;
+                                if !chosen {
+                                    this.realign(options, cx);
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            );
+        div()
+            .relative()
+            .child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_size(px(10.))
+                    .text_color(theme::text())
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(theme::sunken()))
+                    .hover(|s| s.bg(theme::sunken()))
+                    .child(format!("{label} ▾"))
+                    .on_mouse_down(MouseButton::Left, swallow)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(which, cx))),
+            )
+            .when(open, |d| d.child(hang(list, false)))
     }
 
     /// The deposited structure, and each assembly that is more than it.
@@ -8127,6 +8881,9 @@ impl Viewer {
     /// picker for that chain's colour.
     fn legend(&self, structure: &Structure, cx: &mut Context<Self>) -> impl IntoElement {
         let by_chain = self.coloring == Coloring::Chain;
+        // An overlay is not coloured by chain, so a colour picked for one
+        // would not show; its colours are picked in the overlay's section.
+        let comparing = self.compare.is_some();
         let palette = self.palette;
         let total = structure.chains.len();
         let shown = if self.all_chains { total } else { total.min(6) };
@@ -8167,12 +8924,10 @@ impl Viewer {
                                     .items_center()
                                     .justify_center()
                                     .rounded_full()
-                                    .cursor_pointer()
                                     .when(chain.color.is_some() && !picking, |d| {
                                         d.border_1().border_color(theme::faint())
                                     })
                                     .when(picking, |d| d.border_1().border_color(theme::ink()))
-                                    .hover(|d| d.bg(theme::sunken()))
                                     .child(
                                         div()
                                             .size(px(8.))
@@ -8184,13 +8939,17 @@ impl Viewer {
                                                 d.border_1().border_color(theme::faint())
                                             }),
                                     )
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| Tip("Choose a colour".into())).into()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.picking = Some(Pick::Chain(i));
-                                        cx.notify();
-                                    })),
+                                    .when(!comparing, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|d| d.bg(theme::sunken()))
+                                            .tooltip(|_, cx| {
+                                                cx.new(|_| Tip("Choose a colour".into())).into()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.picking = Some(Pick::Chain(i));
+                                                cx.notify();
+                                            }))
+                                    }),
                             )
                             .child(
                                 div()
@@ -9538,6 +10297,191 @@ impl Viewer {
         )
     }
 
+    /// The residues an overlay paired, one structure's letters over the
+    /// other's in numbered blocks of ten: a bar joins the same residue, a dot
+    /// any other pair, and a dash is a gap. Closed under a row of its own.
+    fn alignment_view(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let fit = self.alignment.as_ref()?;
+        let (reference, mobile) = (self.structure.as_ref()?, self.compare.as_ref()?);
+        let open = self.alignment_open;
+        let head = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(key("paired residues"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme::faint())
+                            .child(thousands(fit.aligned)),
+                    )
+                    .child(
+                        div()
+                            .id("open-alignment")
+                            .debug_selector(|| "open-alignment".into())
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .text_size(px(10.))
+                            .cursor_pointer()
+                            .text_color(theme::muted())
+                            .hover(|s| s.bg(theme::sunken()).text_color(theme::text()))
+                            .child(if open { "Hide" } else { "Show" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.alignment_open = !this.alignment_open;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if !open {
+            return Some(head.into_any_element());
+        }
+        let pointed = self
+            .hovered_residue()
+            .or(self.seq_hover)
+            .or(self.selected_residue());
+        let all = alignment_columns(reference, mobile, fit);
+        let shown = if self.all_chains { all.len() } else { 6 };
+        let more = all.len().saturating_sub(shown);
+        let said = |s: &Structure, r: usize| {
+            let r = &s.residues[r];
+            format!("{} {}", r.name, r.seq)
+        };
+        let number = |s: &Structure, r: Option<usize>| {
+            div()
+                .h(px(11.))
+                .font_family(theme::MONO)
+                .text_size(px(8.))
+                .text_color(theme::faint())
+                .child(r.map(|r| s.residues[r].seq.to_string()).unwrap_or_default())
+        };
+        let lists = all.into_iter().take(shown).map(|((ca, cb), columns)| {
+            let blocks: Vec<_> = columns
+                .chunks(SEQUENCE_BLOCK)
+                .map(|block| {
+                    let letters = block.iter().map(|&(a, b)| {
+                        let code = |s: &Structure, r: Option<usize>| {
+                            r.map_or('-', |r| residue_letter(&s.residues[r]))
+                        };
+                        let (x, y) = (code(reference, a), code(mobile, b));
+                        let mark = match (a, b) {
+                            (Some(_), Some(_)) if x == y => "|",
+                            (Some(_), Some(_)) => "·",
+                            _ => " ",
+                        };
+                        let tip: SharedString = match (a, b) {
+                            (Some(a), Some(b)) => format!(
+                                "{} · {} · {:.1} Å",
+                                said(reference, a),
+                                said(mobile, b),
+                                reference.deviation.get(a).copied().unwrap_or_default()
+                            ),
+                            (Some(a), None) => format!("{} · unpaired", said(reference, a)),
+                            (None, Some(b)) => format!("{} · unpaired", said(mobile, b)),
+                            (None, None) => String::new(),
+                        }
+                        .into();
+                        let id = a.unwrap_or_else(|| reference.residues.len() + b.unwrap_or(0));
+                        let near = a.is_some() && pointed == a;
+                        let line = |text: String, color: gpui::Hsla| {
+                            div().h(px(12.)).text_color(color).child(text)
+                        };
+                        div()
+                            .id(("aligned", id))
+                            .debug_selector(move || format!("aligned-{id}"))
+                            .w(px(7.5))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .rounded(px(2.))
+                            .font_family(theme::MONO)
+                            .text_size(px(10.5))
+                            .line_height(px(12.))
+                            .when(near, |d| d.bg(theme::sunken()))
+                            .child(line(x.to_string(), swatch(self.pair_color(0)).into()))
+                            .child(line(mark.to_string(), theme::faint().into()))
+                            .child(line(y.to_string(), swatch(self.pair_color(1)).into()))
+                            .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+                            .when_some(a, |d, a| {
+                                d.cursor_pointer()
+                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        if *hovered {
+                                            this.set_seq_hover(Some(a), cx);
+                                        } else if this.seq_hover == Some(a) {
+                                            this.set_seq_hover(None, cx);
+                                        }
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target = this
+                                            .structure
+                                            .as_ref()
+                                            .and_then(|s| residue_pick(s, a))
+                                            .map(|picked| Target { which: 0, picked });
+                                        this.select(target, cx);
+                                    }))
+                            })
+                    });
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(number(reference, block.iter().find_map(|c| c.0)))
+                        .child(div().flex().children(letters))
+                        .child(number(mobile, block.iter().find_map(|c| c.1)))
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(theme::faint())
+                        .child(format!(
+                            "{} chain {} with {} chain {}",
+                            reference.id.to_uppercase(),
+                            align::chain_name(reference, ca),
+                            mobile.id.to_uppercase(),
+                            align::chain_name(mobile, cb)
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x(px(6.))
+                        .gap_y(px(5.))
+                        .children(blocks),
+                )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(head)
+                .children(lists)
+                .when(more > 0, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme::faint())
+                            .child(format!("and {more} more pairs of chains")),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     /// What is known of the structure, in sections the panel stacks in one
     /// column or the vertical layout's band sets side by side.
     fn info(&self, structure: &Structure, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
@@ -9582,7 +10526,12 @@ impl Viewer {
                     .text_size(px(9.))
                     .text_color(theme::faint())
                     .child(spaced(&format!(
-                        "{} / {}",
+                        "{}{} / {}",
+                        if self.compare.is_some() {
+                            "REFERENCE · "
+                        } else {
+                            ""
+                        },
                         structure.source.label().to_uppercase(),
                         // A file says what format it was; a download, whether
                         // it was measured or predicted.
@@ -9702,12 +10651,15 @@ impl Viewer {
                 )
             })
             .children(self.source_line(structure));
-        vec![
-            head.into_any_element(),
-            atoms.into_any_element(),
-            facts.into_any_element(),
-            plots.into_any_element(),
-        ]
+        self.overlay_section(cx)
+            .into_iter()
+            .chain([
+                head.into_any_element(),
+                atoms.into_any_element(),
+                facts.into_any_element(),
+                plots.into_any_element(),
+            ])
+            .collect()
     }
 
     /// The search, the status and what is known of the structure: a column
@@ -10203,11 +11155,7 @@ impl Viewer {
             } else {
                 self.compare.as_ref()
             };
-            let tint = if t.which == 0 {
-                align::REFERENCE_TINT
-            } else {
-                align::PREDICTION_TINT
-            };
+            let tint = self.pair_color(t.which);
             (s.map(|s| s.id.to_uppercase()).unwrap_or_default(), tint)
         });
         let on_ink = theme::on_ink();
@@ -12449,6 +13397,68 @@ mod ui_tests {
         });
         assert!((0..3).all(|k| (p.0[k] - p.1[k]).abs() < 0.01));
 
+        // By sequence, every chain finds its own.
+        let fit = |view: &Entity<Viewer>, cx: &mut VisualTestContext| {
+            view.update(cx, |this, _| this.alignment.clone().unwrap())
+        };
+        assert_eq!(fit(&view, cx).chains, [(0, 0), (1, 1), (2, 2), (3, 3)]);
+
+        // Aligned again by structure, and then with a chain chosen, keeping
+        // the colouring picked.
+        view.update(cx, |this, cx| this.set_coloring(Coloring::Deviation, cx));
+        click(cx, "align-by");
+        click(cx, "align-by-structure");
+        let by_shape = fit(&view, cx);
+        assert_eq!(by_shape.options.method, align::Method::Structure);
+        assert_eq!(by_shape.chains, [(0, 0)]);
+        assert!(by_shape.tm.unwrap()[0] > 0.999);
+        click(cx, "align-mobile");
+        click(cx, "align-mobile-1");
+        assert_eq!(fit(&view, cx).chains, [(1, 1)]);
+        click(cx, "align-reference");
+        click(cx, "align-reference-0");
+        let crossed = fit(&view, cx);
+        assert_eq!(crossed.chains, [(0, 1)]);
+        assert!(crossed.rmsd > 1.0 && crossed.identical < crossed.aligned);
+        assert!(view.update(cx, |this, _| this.coloring == Coloring::Deviation));
+
+        // The pairs listed, gaps and all, name every paired residue once.
+        view.update(cx, |this, _| {
+            let (r, m) = (
+                this.structure.as_ref().unwrap(),
+                this.compare.as_ref().unwrap(),
+            );
+            let columns = alignment_columns(r, m, &crossed);
+            let paired: Vec<_> = columns[0]
+                .1
+                .iter()
+                .filter_map(|&(a, b)| Some((a?, b?)))
+                .collect();
+            assert_eq!(paired, crossed.pairs);
+            let mut last = None;
+            for a in columns[0].1.iter().filter_map(|c| c.0) {
+                assert!(last.is_none_or(|l| a == l + 1), "{a} after {last:?}");
+                last = Some(a);
+            }
+            this.alignment_open = true;
+        });
+        cx.run_until_parked();
+
+        // The panel says how it went, and the first thing in it.
+        assert!(cx.debug_bounds("overlay-section").is_some());
+        assert!(cx.debug_bounds("tm-score").is_some());
+
+        // From the console too, where a chain that is not there is said.
+        view.update(cx, |this, cx| {
+            this.run_command("align by sequence chain A on C", cx)
+                .unwrap();
+            assert!(this.run_command("align structure chain Q", cx).is_err());
+        });
+        cx.run_until_parked();
+        let named = fit(&view, cx);
+        assert_eq!(named.options.method, align::Method::Sequence);
+        assert_eq!(named.chains, [(2, 0)]);
+
         click(cx, "comparison-close");
         let (comparing, tint) = view.update(cx, |this, _| {
             (
@@ -12457,6 +13467,112 @@ mod ui_tests {
             )
         });
         assert!(!comparing && tint.is_none());
+    }
+
+    #[gpui::test]
+    fn a_pair_wears_the_palettes_colours_or_its_own(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| Viewer::new(Mode::View, window, cx));
+        cx.simulate_resize(gpui::size(px(1300.), px(1000.)));
+        let ubiquitin = formats::load_bytes(SAMPLES[3].file, SAMPLES[3].bytes.to_vec()).unwrap();
+        view.update(cx, |this, cx| {
+            this.show(ubiquitin.clone(), cx);
+            assert!(this.own_colors().is_empty());
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("overlay-section").is_none());
+        view.update(cx, |this, cx| {
+            this.overlay_next = true;
+            this.finish(Ok(ubiquitin.clone()), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("overlay-section").is_some());
+
+        // What each structure is drawn in: its tint, and the triangles.
+        let worn = |view: &Entity<Viewer>, cx: &mut VisualTestContext| {
+            view.update(cx, |this, _| {
+                let tints =
+                    [&this.structure, &this.compare].map(|s| s.as_ref().unwrap().tint.unwrap());
+                assert_eq!(tints, [this.pair_color(0), this.pair_color(1)]);
+                (
+                    tints,
+                    this.base.tris.iter().map(|t| t.c).collect::<Vec<_>>(),
+                )
+            })
+        };
+        let pause = |view: &Entity<Viewer>, cx: &mut VisualTestContext| {
+            view.update(cx, |this, _| {
+                this.last_change = std::time::Instant::now() - UNDO_PAUSE * 2
+            })
+        };
+        let (first, drawn) = worn(&view, cx);
+        assert_eq!(first, [align::REFERENCE_TINT, align::PREDICTION_TINT]);
+
+        // Another palette changes both.
+        pause(&view, cx);
+        click(cx, "palette-button");
+        click(cx, "palette-Magma");
+        let (magma, redrawn) = worn(&view, cx);
+        assert_eq!(magma, Palette::Magma.pair());
+        assert!(magma[0] != first[0] && magma[1] != first[1]);
+        assert_ne!(drawn, redrawn);
+
+        // One picked from the panel, the other from its pill. The pill's
+        // name still only hides it.
+        pause(&view, cx);
+        click(cx, "pair-dot-0");
+        click(cx, "swatch-1");
+        view.update(cx, |this, cx| {
+            this.picking = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(worn(&view, cx).0, [SWATCHES[0], magma[1]]);
+        pause(&view, cx);
+        click(cx, "pill-dot-1");
+        assert!(view.update(cx, |this, _| this.show_prediction));
+        click(cx, "swatch-3");
+        view.update(cx, |this, cx| {
+            this.picking = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(worn(&view, cx).0, [SWATCHES[0], SWATCHES[2]]);
+        click(cx, "show-pair-1");
+        assert!(!view.update(cx, |this, _| this.show_prediction));
+        click(cx, "panel-show-1");
+        assert!(view.update(cx, |this, _| this.show_prediction));
+
+        // Undo takes back the last pick alone.
+        view.update(cx, |this, cx| this.undo(false, cx));
+        assert_eq!(worn(&view, cx).0, [SWATCHES[0], magma[1]]);
+
+        // A picked colour outlasts a palette, and aligning again.
+        click(cx, "palette-button");
+        click(cx, "palette-Viridis");
+        let viridis = Palette::Viridis.pair();
+        assert_eq!(worn(&view, cx).0, [SWATCHES[0], viridis[1]]);
+        assert_eq!(view.update(cx, |this, _| this.own_colors()), ["1UBQ"]);
+        click(cx, "align-by");
+        click(cx, "align-by-structure");
+        assert_eq!(worn(&view, cx).0, [SWATCHES[0], viridis[1]]);
+
+        // Until it is reset, or the overlay goes.
+        click(cx, "pair-unpick-0");
+        assert_eq!(worn(&view, cx).0, viridis);
+        view.update(cx, |this, cx| {
+            this.run_command("color pair #112233 #ffcc00", cx).unwrap();
+            assert!(this.run_command("color pair red blue", cx).is_err());
+        });
+        assert_eq!(
+            settings::hex(worn(&view, cx).0[1]).to_lowercase(),
+            "#ffcc00"
+        );
+        click(cx, "comparison-close");
+        view.update(cx, |this, cx| {
+            assert!(this.compare.is_none() && this.overlay_section(cx).is_none());
+            assert_eq!(this.pair_colors, [None, None]);
+            assert!(this.structure.as_ref().unwrap().tint.is_none());
+        });
     }
 
     #[gpui::test]

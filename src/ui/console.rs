@@ -8,6 +8,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use gpui::Context;
 
 use super::{residue_pick, spread, Layer, Target, Turn, Viewer};
+use crate::align::Method;
 use crate::formats::write;
 use crate::measure::{self, Measurement};
 use crate::render::{self, Coloring, LayerStyle, Palette, Repr, Style};
@@ -16,10 +17,12 @@ use crate::select::Selection;
 /// What `help` lists: each command and what it takes.
 pub const HELP: &[(&str, &str)] = &[
     ("open <id, name or path>", "open a structure, as the search field does"),
-    ("overlay <id or path>", "superimpose another structure onto this one"),
+    ("overlay <id or path> [by sequence|structure] [chain <X> [on <Y>]]", "superimpose another structure onto this one: its chain X on this one's Y"),
+    ("align [by] sequence|structure [chain <X> [on <Y>]]", "align the overlay shown another way, or by other chains"),
     ("show cartoon|tube|sticks|licorice|spheres|surface", "set the representation"),
     ("color chain|rainbow|plddt|bfactor|secondary|hydrophobic|charge|element", "set the colouring scheme"),
     ("color property [<name>] [<low> <high>]", "colour by a per-atom value from the file, such as c_pe or vx"),
+    ("color pair [<#hex> <#hex>|auto]", "colour an overlay's two structures: this one, then the one laid over it"),
     ("palette <name>", "set the colour palette (Spectrum, Viridis, Magma, …)"),
     ("style illustrative|flat|soft|studio", "set the rendering style"),
     ("sticks|spheres|hide <selection>", "apply a representation to a selection"),
@@ -50,6 +53,61 @@ pub const HELP: &[(&str, &str)] = &[
     ("run <script>", "run commands from a script file, one per line"),
     ("undo, redo, help", ""),
 ];
+
+/// How an overlay is to be aligned, as the console has it: `by structure
+/// chain A on B`, any part of it left out.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct How {
+    method: Option<Method>,
+    /// Of the structure laid over, and of the one under it. `auto` is none.
+    chains: [Option<String>; 2],
+}
+
+impl How {
+    /// All of `words`, or nothing.
+    fn parse(words: &[&str]) -> Option<How> {
+        let is = |w: &str, what: &str| w.eq_ignore_ascii_case(what);
+        let chain = |w: &str| (!is(w, "auto")).then(|| w.to_string());
+        let mut how = How::default();
+        let mut rest = words;
+        if let [by, method, after @ ..] = rest {
+            if is(by, "by") {
+                how.method = Some(match method.to_ascii_lowercase().as_str() {
+                    "sequence" => Method::Sequence,
+                    "structure" | "shape" => Method::Structure,
+                    _ => return None,
+                });
+                rest = after;
+            }
+        }
+        match rest {
+            [] => {}
+            // No chain has a longer name; a longer word is a search's.
+            [_, names @ ..] if names.iter().any(|n| n.len() > 4) => return None,
+            [c, over] if is(c, "chain") => how.chains[0] = chain(over),
+            [c, over, on, under] if is(c, "chain") && is(on, "on") => {
+                how.chains = [chain(over), chain(under)];
+            }
+            _ => return None,
+        }
+        Some(how)
+    }
+}
+
+/// What to overlay, and how: the longest ending that reads as `How`, off
+/// the end of the name or path it follows.
+fn overlay_words(text: &str) -> (&str, How) {
+    text.match_indices(char::is_whitespace)
+        .find_map(|(at, _)| {
+            let words: Vec<&str> = text[at..].split_whitespace().collect();
+            let name = text[..at].trim();
+            (!words.is_empty() && !name.is_empty())
+                .then(|| How::parse(&words))
+                .flatten()
+                .map(|how| (name, how))
+        })
+        .unwrap_or((text, How::default()))
+}
 
 fn on_off(arg: &str) -> Result<bool> {
     match arg.trim() {
@@ -99,6 +157,15 @@ impl Viewer {
             "overlay" => {
                 need("a structure to superimpose")?;
                 shown()?;
+                // A file is taken by its whole name, whatever words are in it.
+                let (rest, how) = match PathBuf::from(rest).is_file() {
+                    true => (rest, How::default()),
+                    false => overlay_words(rest),
+                };
+                if let Some(m) = how.method {
+                    self.overlay_by = m;
+                }
+                self.overlay_chains = how.chains;
                 self.overlay_next = true;
                 let path = PathBuf::from(rest);
                 if path.is_file() {
@@ -107,6 +174,26 @@ impl Viewer {
                     self.open(rest, cx);
                 }
                 format!("laying {rest} over")
+            }
+            "align" => {
+                need("sequence or structure, as in align by structure chain A on B")?;
+                let words: Vec<&str> = rest.split_whitespace().collect();
+                let how = match words[0].to_ascii_lowercase().as_str() {
+                    "by" | "chain" => How::parse(&words),
+                    _ => How::parse(&[&["by"], &words[..]].concat()),
+                }
+                .ok_or_else(|| {
+                    anyhow!(
+                        "align takes a method and chains, as in align by structure chain A on B"
+                    )
+                })?;
+                let was = self.overlay_by;
+                self.overlay_by = how.method.unwrap_or(was);
+                if let Err(e) = self.realign_named(&how.chains, cx) {
+                    self.overlay_by = was;
+                    return Err(e);
+                }
+                format!("aligning by {}", self.overlay_by.label())
             }
             "show" | "as" => {
                 let repr = match rest.to_ascii_lowercase().as_str() {
@@ -164,6 +251,29 @@ impl Viewer {
                 let name = s.props[index].name.clone();
                 self.colour_by_property(index, range, cx);
                 format!("coloured by {name}")
+            }
+            "color" | "colour"
+                if rest
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("pair")) =>
+            {
+                shown()?;
+                let words: Vec<&str> = rest.split_whitespace().skip(1).collect();
+                let hex = |w: &str| {
+                    crate::settings::parse_hex(w)
+                        .ok_or_else(|| anyhow!("\"{w}\" is not a colour like #336699"))
+                };
+                let colors = match words[..] {
+                    [] => None,
+                    ["auto"] => Some([None, None]),
+                    [a, b] => Some([Some(hex(a)?), Some(hex(b)?)]),
+                    _ => bail!("color pair takes two colours, or auto for the palette's"),
+                };
+                if !self.color_pair(colors, cx) {
+                    bail!("nothing is overlaid; overlay <id or path> comes first");
+                }
+                "coloured by structure".into()
             }
             "color" | "colour" => {
                 let want = rest.to_ascii_lowercase();
@@ -664,8 +774,9 @@ impl Viewer {
         while let Some(line) = lines.next() {
             let result = self.run_command(&line, cx);
             self.say(&line, result);
-            // Whatever comes after an open waits for what it opens.
-            if self.busy.is_some() {
+            // Whatever comes after an open waits for what it opens, and after
+            // an overlay, for it to be aligned.
+            if self.busy.is_some() || self.aligning.is_some() {
                 self.script = lines.collect();
                 return;
             }
@@ -686,6 +797,44 @@ impl Viewer {
         let len = self.console_log.len();
         if len > 50 {
             self.console_log.drain(..len - 50);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_overlay_says_how_it_is_aligned() {
+        let how = |method, over: Option<&str>, under: Option<&str>| How {
+            method,
+            chains: [over.map(str::to_string), under.map(str::to_string)],
+        };
+        assert_eq!(overlay_words("1MBN"), ("1MBN", How::default()));
+        assert_eq!(
+            overlay_words("1MBN by structure"),
+            ("1MBN", how(Some(Method::Structure), None, None))
+        );
+        assert_eq!(
+            overlay_words("my file.pdb by sequence chain A on b"),
+            (
+                "my file.pdb",
+                how(Some(Method::Sequence), Some("A"), Some("b"))
+            )
+        );
+        assert_eq!(
+            overlay_words("4HHB chain auto on B"),
+            ("4HHB", how(None, None, Some("B")))
+        );
+        // Words that only look like it stay in the name.
+        for name in [
+            "protein by design",
+            "heavy chain",
+            "heavy chain ferritin",
+            "by structure",
+        ] {
+            assert_eq!(overlay_words(name), (name, How::default()));
         }
     }
 }
