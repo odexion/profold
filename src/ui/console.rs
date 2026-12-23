@@ -23,6 +23,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("color chain|rainbow|plddt|bfactor|secondary|hydrophobic|charge|element", "set the colouring scheme"),
     ("color property [<name>] [<low> <high>]", "colour by a per-atom value from the file, such as c_pe or vx"),
     ("color pair [<#hex> <#hex>|auto]", "colour an overlay's two structures: this one, then the one laid over it"),
+    ("color deviation", "colour an overlay by how far apart its paired residues lie, from 0 to 8 Å; grey has no pair"),
     ("palette <name>", "set the colour palette (Spectrum, Viridis, Magma, …)"),
     ("style illustrative|flat|soft|studio", "set the rendering style"),
     ("sticks|spheres|hide <selection>", "apply a representation to a selection"),
@@ -290,6 +291,12 @@ impl Viewer {
                         Coloring::Residue
                     }
                     "element" | "elements" | "atom" => Coloring::Element,
+                    "deviation" => {
+                        if self.compare.is_none() {
+                            bail!("nothing is overlaid; overlay <id or path> comes first");
+                        }
+                        Coloring::Deviation
+                    }
                     _ => {
                         // A palette's name colours by it too.
                         return self.run_command(&format!("palette {rest}"), cx);

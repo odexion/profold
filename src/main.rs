@@ -10,6 +10,8 @@ mod assembly;
 #[cfg(test)]
 mod bench;
 mod bonds;
+mod compare;
+mod connect;
 mod contacts;
 mod dssp;
 mod elements;

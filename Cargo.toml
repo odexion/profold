@@ -13,7 +13,7 @@ smallvec = "1"
 unicode-segmentation = "1"
 anyhow = "1"
 ureq = "3"
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 dirs = "6"
 flate2 = "1"
 wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "wgsl", "metal", "vulkan", "dx12", "gles"] }

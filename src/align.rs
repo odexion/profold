@@ -233,6 +233,8 @@ pub struct Overlay {
     /// The residues paired, the reference's first, in order along each pair
     /// of chains.
     pub pairs: Vec<(usize, usize)>,
+    /// Which of those the fit kept, and the RMSD is over.
+    pub fitted: Vec<bool>,
 }
 
 /// What a chain goes by: its letter, or its place where the file has none.
@@ -407,17 +409,18 @@ fn by_sequence(
         bail!("sequence identity is too low for superposition; align by structure instead");
     }
 
-    let mut kept: Vec<([f64; 3], [f64; 3])> = pairs
+    let points: Vec<([f64; 3], [f64; 3])> = pairs
         .iter()
         .map(|&(a, b)| (alpha(reference, a), alpha(mobile, b)))
         .collect();
+    let mut kept: Vec<usize> = (0..pairs.len()).collect();
     let mut fit = Transform::IDENTITY;
     for _ in 0..5 {
-        let (q, p): (Vec<_>, Vec<_>) = kept.iter().copied().unzip();
+        let (q, p): (Vec<_>, Vec<_>) = kept.iter().map(|&k| points[k]).unzip();
         fit = kabsch(&p, &q).into();
         let d: Vec<f64> = kept
             .iter()
-            .map(|&(q, p)| distance(fit.apply(p), q))
+            .map(|&k| distance(fit.apply(points[k].1), points[k].0))
             .collect();
         let rmsd = (d.iter().map(|d| d * d).sum::<f64>() / d.len() as f64).sqrt();
         // Twice the deviation, or 2 Å for a fit already close.
@@ -435,8 +438,12 @@ fn by_sequence(
     }
     let total: f64 = kept
         .iter()
-        .map(|&(q, p)| distance(fit.apply(p), q).powi(2))
+        .map(|&k| distance(fit.apply(points[k].1), points[k].0).powi(2))
         .sum();
+    let mut fitted = vec![false; pairs.len()];
+    for &k in &kept {
+        fitted[k] = true;
+    }
     let done = Overlay {
         options,
         chains: chosen
@@ -449,6 +456,7 @@ fn by_sequence(
         identical: 0,
         tm: None,
         pairs,
+        fitted,
     };
     Ok((fit, done))
 }
@@ -495,6 +503,7 @@ fn by_structure(
             .iter()
             .map(|&(x, y)| (a[i].residues[x], b[j].residues[y]))
             .collect(),
+        fitted: vec![true; fit.pairs.len()],
     };
     Ok((fit.transform, done))
 }

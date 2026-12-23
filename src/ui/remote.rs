@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use super::console::{overlay_words, HELP};
 use super::{Mode, Place, Viewer};
 use crate::analysis::Plot;
+use crate::compare::Comparison;
 use crate::link::{self, Inbox, Job};
 use crate::movie;
 use crate::protein::{Ss, Structure};
@@ -138,7 +139,8 @@ async fn answer(window: &WindowHandle<Workspace>, job: &Job, cx: &mut AsyncApp) 
                 })
                 .collect();
             let sequences = args["sequences"].as_bool().unwrap_or(false);
-            let mut data = viewer.read(cx).describe(sequences);
+            let alignment = args["alignment_from"].as_u64().map(|n| n as usize);
+            let mut data = viewer.read(cx).describe(sequences, alignment)?;
             data["profold"] = json!(crate::update::VERSION);
             data["tab"] = json!(n);
             data["tabs"] = json!(tabs);
@@ -680,15 +682,19 @@ impl Viewer {
         Ok(Some(v))
     }
 
-    /// All there is to say about the tab, as data.
-    fn describe(&self, sequences: bool) -> Value {
+    /// All there is to say about the tab, as data; with an overlay's
+    /// alignment, residue by residue, from row `alignment` on if given.
+    fn describe(&self, sequences: bool, alignment: Option<usize>) -> Result<Value> {
+        if alignment.is_some() && self.compare.is_none() {
+            bail!("nothing is overlaid in this tab, so there is no alignment");
+        }
         let mut v = json!({
             "structure": self.structure.as_ref().map(|s| structure(s, sequences)),
             "busy": self.doing(),
             "error": self.error.as_ref().map(|e| e.to_string()),
         });
         let Some(s) = &self.structure else {
-            return v;
+            return Ok(v);
         };
         v["view"] = json!({
             "representation": self.repr.label(),
@@ -755,6 +761,21 @@ impl Viewer {
             .take(LISTED)
             .map(|l| json!({ "text": l.text, "atom": l.atom + 1 }))
             .collect();
+        if let Some(site) = &self.site {
+            let residue = |r: usize| json!(crate::compare::name(s, r));
+            v["binding_site"] = json!({
+                "ligand": residue(site.ligand),
+                "within_angstrom": super::SITE_CUTOFF,
+                "residues": site.residues.iter().map(|&r| residue(r)).collect::<Vec<_>>(),
+                "contacts": site.contacts.iter().take(LISTED).map(|c| json!({
+                    "kind": c.kind.label(1),
+                    "ligand_atom": s.atoms[c.a].name(),
+                    "residue": residue(s.atoms[c.b].residue as usize),
+                    "atom": s.atoms[c.b].name(),
+                    "distance": c.distance,
+                })).collect::<Vec<_>>(),
+            });
+        }
         if let Some(over) = &self.compare {
             let mut o = json!({ "structure": structure(over, sequences), "onto": s.id });
             if let Some((rmsd, matched)) = self.fit {
@@ -780,6 +801,16 @@ impl Viewer {
                     });
                 }
             }
+            let compared = Comparison::new(s, over, self.alignment.as_ref());
+            if let Some(c) = &compared {
+                o["differences"] = c.summary();
+            }
+            if let Some(from) = alignment {
+                let c = compared.ok_or_else(|| {
+                    anyhow!("the structures have changed since they were overlaid; overlay again")
+                })?;
+                o["alignment"] = c.page(from);
+            }
             v["overlay"] = o;
         }
         if let Some(volume) = &s.volume {
@@ -792,7 +823,7 @@ impl Viewer {
                 v["analysis"] = found;
             }
         }
-        v
+        Ok(v)
     }
 
     /// The view as it stands, to be drawn `width` pixels wide.
@@ -1270,6 +1301,20 @@ mod tests {
         assert_eq!(over["rmsd_angstrom"].as_f64().unwrap() as f32, rmsd);
         let said = over["tm_score"]["by_length_of_the_one_underneath"].as_f64();
         assert_eq!(said.unwrap() as f32, tm);
+        let differ = &over["differences"];
+        assert_eq!(differ["pairs"], over["residues_paired"]);
+        assert_eq!(differ["residues_in_paired_chains"]["onto"], 141);
+        assert_eq!(differ["residues_in_paired_chains"]["laid_over"], 146);
+        assert!(over["alignment"].is_null());
+        let (_, _, r) = desk.call(cx, "describe", json!({ "alignment_from": 1 }));
+        let rows = &r["structuredContent"]["overlay"]["alignment"];
+        assert_eq!(rows["of"], rows["rows"].as_array().unwrap().len());
+        // Drawn by it too, where there is something to compare with.
+        let (failed, said) = desk.run(cx, &["color deviation"]);
+        assert!(!failed, "{said}");
+        assert_eq!(desk.describe(cx)["view"]["coloring"], "Deviation");
+        let (failed, said, _) = desk.call(cx, "describe", json!({ "tab": 1, "alignment_from": 1 }));
+        assert!(failed && said.contains("nothing is overlaid"), "{said}");
         let (failed, said, _) = desk.call(cx, "picture", json!({ "tab": 3 }));
         assert!(failed && said.contains("there is no tab 3"), "{said}");
     }
@@ -1280,6 +1325,168 @@ mod tests {
             let fit = v.alignment.as_ref().unwrap();
             (fit.rmsd, fit.tm.unwrap()[0])
         })
+    }
+
+    const GUIDE: &str = include_str!("../../docs/agent-guide.md");
+
+    /// The fenced examples of the agents' guide: the state each is for, and
+    /// its commands.
+    fn examples() -> Vec<(&'static str, Vec<&'static str>)> {
+        GUIDE
+            .split("\n```profold ")
+            .skip(1)
+            .map(|part| {
+                let (block, _) = part.split_once("\n```").expect("a block ends");
+                let mut lines = block.lines();
+                (lines.next().unwrap().trim(), lines.collect())
+            })
+            .collect()
+    }
+
+    /// Every example is run, but for those that download or write, which
+    /// are read as they would be.
+    #[gpui::test]
+    fn the_guides_examples_work(cx: &mut TestAppContext) {
+        let mut desk = Desk::new(cx);
+        let file = desk.path("4hhb.pdb.gz");
+        let melt = desk.path("lj-melt.lammpstrj.gz");
+        let mut ran = 0;
+        for (state, lines) in examples() {
+            let first = match state {
+                "protein" => vec![format!("open {file}")],
+                "overlay" => vec![
+                    format!("open {file}"),
+                    format!("overlay {file} by structure chain B on A"),
+                ],
+                "trajectory" => vec![format!("open {melt}")],
+                "properties" => {
+                    let text = "3\nProperties=species:S:1:pos:R:3:c_pe:R:1\n\
+                                C 0 0 0 -4.5\nC 0 0 1.5 -2\nO 0 1.2 2 -3.5\n";
+                    std::fs::write(desk.path("p.xyz"), text).unwrap();
+                    vec![format!("open {}", desk.path("p.xyz"))]
+                }
+                "map" => {
+                    let mut text = String::from(
+                        "a\nb\n1 0 0 0\n3 1.0 0 0\n3 0 1.0 0\n3 0 0 1.0\n8 8.0 1 1 1\n",
+                    );
+                    for i in 0..27 {
+                        text += &format!("{}\n", if i == 13 { 1.0 } else { 0.01 });
+                    }
+                    std::fs::write(desk.path("m.cube"), text).unwrap();
+                    vec![format!("open {}", desk.path("m.cube"))]
+                }
+                "open" => {
+                    for line in lines {
+                        let (verb, rest) = split(line);
+                        assert!(verb == "open" || verb == "overlay", "{line}");
+                        // All that follows the name is taken for how.
+                        let name = match verb.as_str() {
+                            "overlay" => overlay_words(rest).0,
+                            _ => rest,
+                        };
+                        assert!(verb == "open" || !name.contains(' '), "{line}");
+                        use crate::fetch::Input::*;
+                        let input = crate::fetch::classify(name);
+                        assert!(
+                            matches!(input, Pdb(_) | UniProt(_) | Cid(_) | Query(_)),
+                            "{line}"
+                        );
+                    }
+                    continue;
+                }
+                "save" => {
+                    for line in lines {
+                        let (verb, rest) = split(line);
+                        assert!(resolved(line, None).1.is_some(), "{line}");
+                        if verb == "movie" {
+                            let words = movie::words(rest);
+                            let path = Path::new(&words[0]);
+                            movie::parse_args(Default::default(), path, &words[1..]).unwrap();
+                        } else {
+                            let ends = [".png", ".pdb", ".cif", ".profold"];
+                            assert!(verb == "save" && ends.iter().any(|e| rest.ends_with(e)));
+                        }
+                    }
+                    continue;
+                }
+                other => panic!("there is no state {other}"),
+            };
+            let first: Vec<&str> = first.iter().map(String::as_str).collect();
+            let (failed, said) = desk.run(cx, &first);
+            assert!(!failed, "{said}");
+            let (failed, said) = desk.run(cx, &lines);
+            assert!(!failed, "{said}");
+            for line in said.lines() {
+                let none = line.contains("→ 0 atoms") || line.contains("→ 0 labels");
+                assert!(!none || line.starts_with("label clear"), "{line}");
+            }
+            ran += lines.len();
+        }
+        assert!(ran > 80, "only {ran}");
+    }
+
+    /// Every command that `help` lists, each way it can be said.
+    #[test]
+    fn the_guide_covers_every_command() {
+        let has = |words: &str| {
+            [format!("`{words}"), format!("\n{words}")]
+                .iter()
+                .any(|w| GUIDE.contains(w.as_str()))
+        };
+        for (command, _) in HELP {
+            for part in command.split(", ") {
+                let part = part.trim_start_matches('[');
+                let (verbs, takes) = part.split_once(' ').unwrap_or((part, ""));
+                if verbs.starts_with('<') || verbs == "…" {
+                    continue;
+                }
+                for verb in verbs.split('|') {
+                    assert!(has(verb), "{verb} is not in the guide");
+                }
+                let first = takes.split(' ').next().unwrap_or_default();
+                let choices = first.trim_matches(['[', ']']);
+                if choices.contains('|') && !choices.contains(['<', '.', '#']) {
+                    for choice in choices.split('|') {
+                        assert!(
+                            has(&format!("{verbs} {choice}")) || has(choice),
+                            "{verbs} {choice} is not in the guide"
+                        );
+                    }
+                }
+                // A film's settings.
+                for word in takes
+                    .split(' ')
+                    .filter(|w| verbs == "movie" && w.contains('='))
+                {
+                    let key = word.split('=').next().unwrap().trim_start_matches('[');
+                    let written = format!("{key}=");
+                    assert!(key == "key" || GUIDE.contains(&written), "{written}");
+                }
+            }
+        }
+    }
+
+    /// A pocket as data: haem A of 4HHB is held by His 87 and lies by His 58.
+    #[gpui::test]
+    fn a_binding_site_is_described(cx: &mut TestAppContext) {
+        let mut desk = Desk::new(cx);
+        let file = desk.path("4hhb.pdb.gz");
+        let (failed, said) = desk.run(cx, &[&format!("open {file}"), "site HEM"]);
+        assert!(!failed, "{said}");
+        let site = desk.describe(cx)["binding_site"].clone();
+        assert_eq!(site["ligand"], "A HEM 142");
+        let residues = site["residues"].as_array().unwrap();
+        for r in ["A HIS 58", "A HIS 87"] {
+            assert!(residues.contains(&json!(r)), "{site}");
+        }
+        let contacts = site["contacts"].as_array().unwrap();
+        let iron = contacts.iter().find(|c| c["kind"] == "metal contact");
+        let iron = iron.unwrap();
+        assert_eq!(
+            (&iron["ligand_atom"], &iron["residue"], &iron["atom"]),
+            (&json!("FE"), &json!("A HIS 87"), &json!("NE2"))
+        );
+        assert!((iron["distance"].as_f64().unwrap() - 2.14).abs() < 0.01);
     }
 
     #[gpui::test]
