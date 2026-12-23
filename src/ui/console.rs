@@ -13,6 +13,7 @@ use crate::formats::write;
 use crate::measure::{self, Measurement};
 use crate::render::{self, Coloring, LayerStyle, Palette, Repr, Style};
 use crate::select::Selection;
+use crate::settings::write_whole;
 
 /// What `help` lists: each command and what it takes.
 pub const HELP: &[(&str, &str)] = &[
@@ -146,6 +147,7 @@ impl Viewer {
             "help" | "?" => HELP.iter().map(|(c, _)| *c).collect::<Vec<_>>().join(" · "),
             "open" | "load" | "fetch" => {
                 need("a structure to open")?;
+                self.free_to_open()?;
                 let path = PathBuf::from(rest);
                 if path.is_file() {
                     self.open_path(path, cx);
@@ -157,6 +159,7 @@ impl Viewer {
             "overlay" => {
                 need("a structure to superimpose")?;
                 shown()?;
+                self.free_to_open()?;
                 // A file is taken by its whole name, whatever words are in it.
                 let (rest, how) = match PathBuf::from(rest).is_file() {
                     true => (rest, How::default()),
@@ -673,10 +676,16 @@ impl Viewer {
                     .map(|e| e.to_string_lossy().to_ascii_lowercase())
                     .unwrap_or_default();
                 let s = shown()?;
+                let mut without = String::new();
                 match ext.as_str() {
-                    "pdb" => std::fs::write(path, write::pdb(&s, |_| true))?,
-                    "cif" | "mmcif" => std::fs::write(path, write::mmcif(&s, |_| true))?,
-                    "profold" => std::fs::write(path, self.session_json().unwrap_or_default())?,
+                    "pdb" => write_whole(path, write::pdb(&s, |_| true)?.as_bytes())?,
+                    "cif" | "mmcif" => write_whole(path, write::mmcif(&s, |_| true).as_bytes())?,
+                    "profold" => {
+                        write_whole(path, self.session_json().unwrap_or_default().as_bytes())?;
+                        if let Some(left) = self.session_leaves() {
+                            without = format!(", without {left}");
+                        }
+                    }
                     "png" => {
                         let shown = self.cache.borrow().size;
                         let (w, h) = (shown.0.max(640), shown.1.max(480));
@@ -716,7 +725,7 @@ impl Viewer {
                     }
                     other => bail!("save writes .png, .pdb, .cif or .profold, not .{other}"),
                 }
-                format!("saved {}", path.display())
+                format!("saved {}{without}", path.display())
             }
             "movie" | "film" => self.movie_command(rest, cx)?,
             "record" => match rest {
@@ -765,6 +774,14 @@ impl Viewer {
             }
             other => bail!("\"{other}\" is not a known command; type help for a list"),
         })
+    }
+
+    /// An error while something else is still on its way.
+    fn free_to_open(&self) -> Result<()> {
+        if self.busy.is_some() {
+            bail!("something is still being opened; wait for it, or use a new tab");
+        }
+        Ok(())
     }
 
     /// Run lines one after another. Opening something waits: the lines after

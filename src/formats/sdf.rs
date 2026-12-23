@@ -17,7 +17,13 @@ fn field(line: &str, a: usize, b: usize) -> &str {
     line.get(a..b.min(line.len())).unwrap_or("").trim()
 }
 
+/// A record as it stands, or as it reads without blank lines before it,
+/// which some files put in.
 fn read(record: &str) -> Option<Molecule> {
+    read_at(record).or_else(|| read_at(record.trim_start_matches('\n')))
+}
+
+fn read_at(record: &str) -> Option<Molecule> {
     let lines: Vec<&str> = record.lines().collect();
     let name = lines.first()?.trim().to_string();
     let counts = lines.get(3)?;
@@ -75,9 +81,15 @@ fn read_v3000(name: String, lines: &[&str]) -> Option<Molecule> {
 
 pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
     let text = text.replace("\r\n", "\n");
+    // A record's first line is its title, which may be empty: only the end of
+    // the line $$$$ stands on is not part of the next.
     let mut records = text
         .split("$$$$")
-        .map(|r| r.trim_start_matches('\n'))
+        .enumerate()
+        .map(|(i, r)| match r.split_once('\n') {
+            Some((_, rest)) if i > 0 => rest,
+            _ => r,
+        })
         .filter(|r| !r.trim().is_empty());
     let Some(first) = records.next().and_then(read) else {
         bail!("no molecule found in SD file");
@@ -102,11 +114,13 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
         .map(|[a, c]| [a - 1, c - 1])
         .collect();
 
+    let mut left_out = 0;
     for m in records.filter_map(read) {
         let same = m.atoms.len() == first.atoms.len()
             && m.atoms.iter().zip(&first.atoms).all(|(a, f)| a.0 == f.0);
-        if !same {
-            break;
+        if !same || left_out > 0 {
+            left_out += 1;
+            continue;
         }
         b.frames.push(Snapshot {
             step: None,
@@ -115,6 +129,9 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
         });
     }
 
+    if left_out > 0 {
+        b.notes.push(super::other_molecules(left_out));
+    }
     if b.len() == 0 {
         bail!("no atoms found in SD file");
     }

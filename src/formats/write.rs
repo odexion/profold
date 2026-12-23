@@ -3,10 +3,13 @@
 
 use std::fmt::Write;
 
-use crate::protein::Structure;
+use anyhow::{bail, Result};
 
-/// The structure, or the atoms `keep` passes, as a PDB file.
-pub fn pdb(s: &Structure, keep: impl Fn(usize) -> bool) -> String {
+use crate::protein::{Cell, Structure};
+
+/// The structure, or the atoms `keep` passes, as a PDB file: an error where
+/// a number does not fit the format's columns, which would read back wrong.
+pub fn pdb(s: &Structure, keep: impl Fn(usize) -> bool) -> Result<String> {
     let mut out = String::new();
     // Seventy characters a line, broken between words, as the reader joins
     // them with a space.
@@ -31,16 +34,15 @@ pub fn pdb(s: &Structure, keep: impl Fn(usize) -> bool) -> String {
     let mut serial = 0usize;
     // In the order the atoms were read, which is the file's: a chain, its
     // TER, and the ligands after.
-    let mut open: Option<(usize, String, i32)> = None;
-    let ter = |out: &mut String, serial: &mut usize, (ci, name, seq): (usize, String, i32)| {
+    let mut open: Option<(usize, String, String)> = None;
+    let ter = |out: &mut String, serial: &mut usize, (ci, name, seq): (usize, String, String)| {
         *serial += 1;
-        let _ = writeln!(
-            out,
-            "TER   {:>5}      {name:>3} {}{:>4}",
+        let line = format!(
+            "TER   {:>5}      {name:>3} {}{seq}",
             *serial % 100_000,
             chains[ci],
-            seq.rem_euclid(10_000)
         );
+        let _ = writeln!(out, "{}", line.trim_end());
     };
     for i in (0..s.atoms.len()).filter(|&i| keep(i)) {
         let a = &s.atoms[i];
@@ -64,26 +66,59 @@ pub fn pdb(s: &Structure, keep: impl Fn(usize) -> bool) -> String {
         };
         let name = pdb_atom_name(a.name(), symbol);
         let res_name: String = res.name.chars().take(3).collect();
-        let [x, y, z] = a.pos;
+        let Some(number) = pdb_residue_number(res.seq) else {
+            bail!(
+                "residue number {} does not fit a PDB file; save it as mmCIF",
+                res.seq
+            );
+        };
+        // The number, then the insertion code's own column.
+        let number = format!("{number:>4}{}", res.ins.unwrap_or(' '));
+        let [x, y, z] = a.pos.map(|v| format!("{v:>8.3}"));
+        if let Some(wide) = [&x, &y, &z].into_iter().find(|v| v.len() > 8) {
+            bail!("a coordinate of {wide} Å does not fit a PDB file; save it as mmCIF");
+        }
         let _ = writeln!(
             out,
-            "{record}{:>5} {name} {res_name:>3} {}{:>4}    {x:>8.3}{y:>8.3}{z:>8.3}{:>6.2}{:>6.2}          {:>2}",
+            "{record}{:>5} {name} {res_name:>3} {}{number}   {x}{y}{z}{:>6.2}{:>6.2}          {:>2}",
             serial % 100_000,
             chains[ci],
-            res.seq.rem_euclid(10_000),
             1.0,
             a.b.clamp(-99.99, 999.99),
             symbol.to_uppercase(),
         );
         if polymer {
-            open = Some((ci, res_name, res.seq));
+            open = Some((ci, res_name, number));
         }
     }
     if let Some(prev) = open {
         ter(&mut out, &mut serial, prev);
     }
     out.push_str("END\n");
-    out
+    Ok(out)
+}
+
+/// A residue number in PDB's four columns: as it is, or past 9999 in
+/// hybrid-36, where A000 follows 9999. `None` for one too far either way.
+fn pdb_residue_number(seq: i32) -> Option<String> {
+    const LETTERS: i32 = 26 * 36 * 36 * 36;
+    if (-999..=9999).contains(&seq) {
+        return Some(seq.to_string());
+    }
+    let n = seq
+        .checked_sub(10_000)
+        .filter(|n| (0..2 * LETTERS).contains(n))?;
+    let (first, mut n) = if n < LETTERS {
+        (b'A', n)
+    } else {
+        (b'a', n - LETTERS)
+    };
+    n += 10 * 36 * 36 * 36;
+    let digits = [36 * 36 * 36, 36 * 36, 36, 1].map(|place| {
+        let d = (n / place % 36) as u8;
+        char::from(if d < 10 { b'0' + d } else { first + d - 10 })
+    });
+    Some(digits.iter().collect())
 }
 
 /// PDB's atom name column: a one-letter element's names start a column in,
@@ -135,22 +170,30 @@ pub fn mmcif(s: &Structure, keep: impl Fn(usize) -> bool) -> String {
         let _ = writeln!(out, "_struct.title {}", quote(&s.title));
         out.push_str("#\n");
     }
+    if let Some([a, b, c, alpha, beta, gamma]) = s.cell.as_ref().and_then(cell_parameters) {
+        let _ = write!(
+            out,
+            "_cell.length_a {a:.4}\n_cell.length_b {b:.4}\n_cell.length_c {c:.4}\n\
+             _cell.angle_alpha {alpha:.4}\n_cell.angle_beta {beta:.4}\n_cell.angle_gamma {gamma:.4}\n#\n"
+        );
+    }
     write_assemblies(&mut out, s);
     out.push_str(
         "loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n\
          _atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n\
          _atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n\
          _atom_site.B_iso_or_equiv\n_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n\
-         _atom_site.pdbx_PDB_model_num\n",
+         _atom_site.pdbx_PDB_ins_code\n_atom_site.pdbx_PDB_model_num\n",
     );
     for (serial, i) in (0..s.atoms.len()).filter(|&i| keep(i)).enumerate() {
         let a = &s.atoms[i];
         let res = &s.residues[a.residue as usize];
         let chain = &s.chains[res.chain as usize];
-        let asym = if chain.id.trim().is_empty() {
-            "A"
-        } else {
-            chain.id.as_str()
+        let auth = chain.id.trim();
+        let asym = match &res.label {
+            Some(l) => l,
+            None if auth.is_empty() => "A",
+            None => auth,
         };
         let group = if res.outside_polymer() {
             "HETATM"
@@ -170,7 +213,7 @@ pub fn mmcif(s: &Structure, keep: impl Fn(usize) -> bool) -> String {
         let [x, y, z] = a.pos;
         let _ = writeln!(
             out,
-            "{group} {} {symbol} {} {} {} {} {x:.3} {y:.3} {z:.3} 1.00 {:.2} {} {} 1",
+            "{group} {} {symbol} {} {} {} {} {x:.3} {y:.3} {z:.3} 1.00 {:.2} {} {} {} 1",
             serial + 1,
             quote(name),
             quote(&res.name),
@@ -178,11 +221,38 @@ pub fn mmcif(s: &Structure, keep: impl Fn(usize) -> bool) -> String {
             res.seq,
             a.b,
             res.seq,
-            quote(asym),
+            quote(auth),
+            res.ins.map_or("?".into(), |c| quote(&c.to_string())),
         );
     }
     out.push_str("#\n");
     out
+}
+
+/// A cell's lengths and angles, where they say all there is to it: with its
+/// first edge along x and its second in the plane of x and y, which is how
+/// a reader lays them out again.
+fn cell_parameters(cell: &Cell) -> Option<[f64; 6]> {
+    let v = cell.vectors.map(|v| v.map(f64::from));
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let [a, b, c] = v.map(|v| dot(v, v).sqrt());
+    let small = 1e-4 * a.max(b).max(c);
+    let upright = [v[0][1], v[0][2], v[1][2]].iter().all(|x| x.abs() <= small)
+        && v[0][0] > small
+        && v[1][1] > small
+        && v[2][2] > small;
+    let angle =
+        |p, q, lp: f64, lq: f64| (dot(p, q) / (lp * lq)).clamp(-1.0, 1.0).acos().to_degrees();
+    upright.then(|| {
+        [
+            a,
+            b,
+            c,
+            angle(v[1], v[2], b, c),
+            angle(v[0], v[2], a, c),
+            angle(v[0], v[1], a, b),
+        ]
+    })
 }
 
 /// The assemblies, as `pdbx_struct_assembly_gen` and `pdbx_struct_oper_list`
@@ -206,7 +276,20 @@ fn write_assemblies(out: &mut String, s: &Structure) {
                     (i + 1).to_string()
                 })
                 .collect();
-            rows.push((a.id.clone(), ids.join(","), part.chains.join(",")));
+            // By the labels the atom sites carry.
+            let mut asyms: Vec<&str> = Vec::new();
+            for res in &s.residues {
+                let chain = s.chains[res.chain as usize].id.as_str();
+                if !part.chains.iter().any(|c| c == chain) {
+                    continue;
+                }
+                let label = res.label.as_deref().unwrap_or(chain);
+                let named = part.labels.is_empty() || part.labels.iter().any(|l| l == label);
+                if named && asyms.last() != Some(&label) && !asyms.contains(&label) {
+                    asyms.push(label);
+                }
+            }
+            rows.push((a.id.clone(), ids.join(","), asyms.join(",")));
         }
     }
     out.push_str("loop_\n_pdbx_struct_assembly.id\n_pdbx_struct_assembly.oligomeric_details\n");
@@ -289,7 +372,7 @@ mod tests {
     #[test]
     fn pdb_and_mmcif_read_back_as_written() {
         let s = sample("4hhb.pdb.gz");
-        let text = pdb(&s, |_| true);
+        let text = pdb(&s, |_| true).unwrap();
         let back = parse(&text, Format::Pdb, "4hhb".into(), Source::File).unwrap();
         same(&s, &back);
         assert_eq!(back.title, s.title);
@@ -312,6 +395,7 @@ mod tests {
             name: "dimeric".into(),
             parts: vec![crate::assembly::Part {
                 chains: vec!["A".into()],
+                labels: vec![],
                 ops: vec![crate::assembly::IDENTITY, turn],
             }],
         }];
@@ -328,7 +412,7 @@ mod tests {
     #[test]
     fn a_filter_keeps_only_its_atoms() {
         let s = sample("1crn.pdb.gz");
-        let text = pdb(&s, |i| s.atoms[i].residue < 5);
+        let text = pdb(&s, |i| s.atoms[i].residue < 5).unwrap();
         let back = parse(&text, Format::Pdb, "part".into(), Source::File).unwrap();
         assert_eq!(back.residues.len(), 5);
         assert_eq!(

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use anyhow::{bail, Result};
 
 use super::{cell_from_parameters, element_or_number};
-use crate::protein::{Builder, Record, Snapshot, Source, Structure};
+use crate::protein::{Builder, Element, Record, Snapshot, Source, Structure};
 
 #[derive(PartialEq)]
 enum Section {
@@ -25,7 +25,25 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
     let mut molecule = 0usize;
     let mut line_in_section = 0usize;
     let mut ids: HashMap<String, u32> = HashMap::new();
-    let mut frame: Vec<[f32; 3]> = Vec::new();
+    // The atoms of the molecule being read, past the first, and the first's
+    // elements to hold them against.
+    let mut frame: Vec<(Element, [f32; 3])> = Vec::new();
+    let mut elements: Vec<Element> = Vec::new();
+    let mut left_out = 0;
+    // Poses of one molecule are its frames; another that happens to have as
+    // many atoms is not one of them, nor is anything after it.
+    let mut add = |b: &mut Builder, elements: &[Element], frame: Vec<(Element, [f32; 3])>| {
+        let same = elements.iter().eq(frame.iter().map(|(e, _)| e));
+        if !same || left_out > 0 {
+            left_out += 1;
+            return;
+        }
+        b.frames.push(Snapshot {
+            step: None,
+            pos: frame.into_iter().map(|(_, p)| p).collect(),
+            cell: None,
+        });
+    };
 
     for line in text.lines() {
         let t = line.trim();
@@ -34,11 +52,7 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
                 "MOLECULE" => {
                     molecule += 1;
                     if molecule > 2 || (molecule == 2 && !frame.is_empty()) {
-                        b.frames.push(Snapshot {
-                            step: None,
-                            pos: std::mem::take(&mut frame),
-                            cell: None,
-                        });
+                        add(&mut b, &elements, std::mem::take(&mut frame));
                     }
                     Section::Molecule
                 }
@@ -70,10 +84,6 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
                 ) else {
                     continue;
                 };
-                if molecule > 1 {
-                    frame.push([x, y, z]);
-                    continue;
-                }
                 // "C.ar", "N.am", "Fe": the element is before the dot.
                 let sybyl = f[5];
                 let symbol = sybyl.split('.').next().unwrap_or(sybyl);
@@ -81,6 +91,11 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
                 if !element.is_known() {
                     element = element_or_number(f[1]);
                 }
+                if molecule > 1 {
+                    frame.push((element, [x, y, z]));
+                    continue;
+                }
+                elements.push(element);
                 // "ALA12" is residue ALA, number 12.
                 let subst = f.get(7).copied().unwrap_or("");
                 let res_name = subst.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -112,11 +127,10 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
         }
     }
     if !frame.is_empty() {
-        b.frames.push(Snapshot {
-            step: None,
-            pos: frame,
-            cell: None,
-        });
+        add(&mut b, &elements, frame);
+    }
+    if left_out > 0 {
+        b.notes.push(super::other_molecules(left_out));
     }
 
     if b.len() == 0 {

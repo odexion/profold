@@ -7,7 +7,7 @@
 use anyhow::{bail, Result};
 
 use super::element_or_number;
-use crate::protein::{Builder, Cell, Record, Snapshot, Source, Structure};
+use crate::protein::{cut_short, Builder, Cell, Record, Snapshot, Source, Structure};
 
 /// `key=value` pairs from an extended XYZ comment line, with quoted values.
 fn pairs(comment: &str) -> Vec<(String, String)> {
@@ -17,11 +17,20 @@ fn pairs(comment: &str) -> Vec<(String, String)> {
         while chars.peek().is_some_and(|c| c.is_whitespace()) {
             chars.next();
         }
-        let key: String = chars
-            .by_ref()
-            .take_while(|c| *c != '=' && !c.is_whitespace())
-            .collect();
-        if key.is_empty() {
+        let mut key = String::new();
+        let mut end = None;
+        for c in chars.by_ref() {
+            if c == '=' || c.is_whitespace() {
+                end = Some(c);
+                break;
+            }
+            key.push(c);
+        }
+        if end != Some('=') || key.is_empty() {
+            // A word on its own is a flag that is set.
+            if !key.is_empty() {
+                out.push((key.to_ascii_lowercase(), "T".into()));
+            }
             if chars.peek().is_none() {
                 break;
             }
@@ -113,7 +122,8 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
         if first {
             names = extra.iter().map(|e| e.1.clone()).collect();
         }
-        let mut values: Vec<Vec<f32>> = vec![Vec::with_capacity(n); names.len()];
+        let mut values: Vec<Vec<f32>> =
+            vec![Vec::with_capacity(super::room(n, text.len())); names.len()];
         let mut cell = get("lattice").and_then(lattice);
         if let (Some(c), Some(o)) = (cell.as_mut(), get("origin")) {
             let o: Vec<f32> = o
@@ -131,7 +141,7 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
             b.cell = cell;
         }
 
-        let mut frame = Vec::with_capacity(if first { 0 } else { n });
+        let mut frame = Vec::with_capacity(if first { 0 } else { super::room(n, text.len()) });
         for _ in 0..n {
             let Some(line) = lines.next() else { break };
             let f: Vec<&str> = line.split_whitespace().collect();
@@ -174,6 +184,7 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
             first = false;
         } else {
             if frame.len() != expected {
+                b.notes.push(cut_short(b.frames.len() + 1));
                 break;
             }
             b.frames.push(Snapshot {

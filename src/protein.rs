@@ -129,7 +129,12 @@ pub struct Residue {
     pub name: String,
     /// Author numbering, which often does not start at one.
     pub seq: i32,
+    /// The letter that tells residues of one number apart: the A of 52A.
+    pub ins: Option<char>,
     pub chain: u16,
+    /// The chain mmCIF itself puts it in, its `label_asym_id`: a ligand has
+    /// one of its own within the author's chain. `None` in other formats.
+    pub label: Option<Arc<str>>,
     /// Indices into `Structure::atoms` of the backbone atoms.
     pub ca: Option<u32>,
     pub n: Option<u32>,
@@ -149,6 +154,14 @@ pub struct Residue {
 impl Residue {
     pub fn backbone(&self) -> Option<(u32, u32, u32, u32)> {
         Some((self.n?, self.ca?, self.c?, self.o?))
+    }
+
+    /// Its number with its insertion code, as papers write it: `52A`.
+    pub fn number(&self) -> String {
+        match self.ins {
+            Some(c) => format!("{}{c}", self.seq),
+            None => self.seq.to_string(),
+        }
     }
 
     /// Neither an amino acid nor a nucleotide: a ligand, an ion or solvent.
@@ -327,12 +340,17 @@ pub struct Structure {
     pub volume: Option<Arc<crate::volume::Volume>>,
     /// Which of them `Coloring::Property` paints by.
     pub prop_color: Option<PropertyColor>,
+    /// What reading the file left out or could not make sense of, to be
+    /// said when it is opened.
+    pub notes: Vec<String>,
     /// Each property's own span, worked out when first asked.
     prop_spans: std::sync::OnceLock<Vec<Option<(f32, f32)>>>,
     /// The span of B-factors colouring runs over, worked out when first asked.
     b_span: std::sync::OnceLock<Option<(f32, f32)>>,
     /// Each residue's place among the polymer's, for the rainbow.
     rank: std::sync::OnceLock<(Vec<u32>, u32)>,
+    /// `mass_kda`, which is shown on every repaint.
+    mass: std::sync::OnceLock<f32>,
 }
 
 impl Structure {
@@ -361,9 +379,11 @@ impl Structure {
             props: Vec::new(),
             volume: None,
             prop_color: None,
+            notes: Vec::new(),
             prop_spans: std::sync::OnceLock::new(),
             b_span: std::sync::OnceLock::new(),
             rank: std::sync::OnceLock::new(),
+            mass: std::sync::OnceLock::new(),
         }
     }
 
@@ -400,6 +420,7 @@ impl Structure {
     pub fn forget_derived(&mut self) {
         self.b_span = std::sync::OnceLock::new();
         self.rank = std::sync::OnceLock::new();
+        self.mass = std::sync::OnceLock::new();
         self.prop_spans = std::sync::OnceLock::new();
     }
 
@@ -617,6 +638,33 @@ impl Structure {
         Some(s)
     }
 
+    /// Whether every atom is somewhere a file could mean: a number, and
+    /// within ten centimetres. A trajectory is cut at the first frame that is not,
+    /// as a simulation that blew up leaves them.
+    pub fn check_positions(&mut self) -> anyhow::Result<()> {
+        let sane = |p: &[f32; 3]| p.iter().all(|x| x.abs() < 1e9);
+        if let Some(i) = self.atoms.iter().position(|a| !sane(&a.pos)) {
+            anyhow::bail!("atom {} has no usable position", i + 1);
+        }
+        let bad = self.frames.iter().position(|f| !f.pos.iter().all(sane));
+        if let Some(k) = bad {
+            Arc::make_mut(&mut self.frames).truncate(k);
+            for p in &mut self.props {
+                Arc::make_mut(&mut p.frames).truncate(k);
+            }
+            if k < 2 {
+                self.frames = Arc::default();
+                for p in &mut self.props {
+                    p.frames = Arc::default();
+                }
+            }
+            self.notes.push(format!(
+                "Reading stopped after frame {k}: atoms in the next have no usable position."
+            ));
+        }
+        Ok(())
+    }
+
     /// Each copy of a ligand, by residue name: its residues, in file order.
     pub fn copies(&self, name: &str) -> Vec<usize> {
         (0..self.residues.len())
@@ -762,7 +810,7 @@ impl Structure {
             (n, _) => n,
         };
         if !r.outside_polymer() || self.has_polymer() {
-            format!("{}{} {name}", r.name, r.seq)
+            format!("{}{} {name}", r.name, r.number())
         } else {
             format!("{name} {}", atom + 1)
         }
@@ -810,7 +858,7 @@ impl Structure {
         if named {
             let (kind, title, color) = residue_class(r, a.element);
             card.title = title;
-            card.tag = format!("{} {}", r.name.trim(), r.seq);
+            card.tag = format!("{} {}", r.name.trim(), r.number());
             card.class = Some((residue_code(r), kind, color));
             // Helix, strand and coil are a protein's; a nucleic acid's
             // strand is always "coil".
@@ -941,19 +989,54 @@ impl Structure {
         (best, seq)
     }
 
-    /// Molecular weight in kilodalton, from the sequence rather than the
-    /// atoms: most files carry no hydrogens, so adding up what is in the
-    /// coordinates would come out roughly seven per cent light.
+    /// Molecular weight in kilodalton, a polymer's from its sequence rather
+    /// than the atoms: most files carry no hydrogens, so adding up what is in
+    /// the coordinates would come out roughly seven per cent light. Ligands,
+    /// ions and residues of no known kind weigh what their atoms do.
     pub fn mass_kda(&self) -> f32 {
-        let residues: f32 = self
+        *self.mass.get_or_init(|| self.work_out_mass())
+    }
+
+    fn work_out_mass(&self) -> f32 {
+        let known: Vec<Option<f32>> = self
             .residues
             .iter()
-            .filter(|r| !is_solvent(&r.name))
-            .map(|r| residue_mass(r.code))
-            .sum();
-        // One water is released per peptide bond, so each chain keeps one.
-        let water = 18.0153 * self.chains.len().max(1) as f32;
-        (residues + water) / 1000.0
+            .map(|r| {
+                if is_solvent(&r.name) {
+                    Some(0.0)
+                } else if r.ca.is_some() || r.code != 'X' {
+                    Some(residue_mass(r))
+                } else {
+                    nucleotide_mass(&r.name)
+                }
+            })
+            .collect();
+        let mut total = 0.0f64;
+        let mut phosphate = vec![false; self.residues.len()];
+        for a in &self.atoms {
+            let r = a.residue as usize;
+            if known[r].is_none() {
+                total += f64::from(a.element.mass());
+            }
+            phosphate[r] |= a.name() == "P";
+        }
+        total += known.iter().flatten().map(|&m| f64::from(m)).sum::<f64>();
+        for chain in &self.chains {
+            let polymer = |&&r: &&u32| !self.residues[r as usize].outside_polymer();
+            let Some(&first) = chain.residues.iter().find(polymer) else {
+                continue;
+            };
+            // One water is released per bond along the chain, so each chain
+            // keeps one.
+            total += 18.0153;
+            // A strand made in a synthesiser starts without the phosphate
+            // the masses of its nucleotides count.
+            let first = first as usize;
+            if nucleotide_mass(&self.residues[first].name).is_some() && !phosphate[first] {
+                total -= 79.9799;
+            }
+        }
+        (total / 1000.0) as f32
     }
 
     /// The chains worth folding, one entry per distinct sequence: the ids of
@@ -1000,10 +1083,35 @@ impl Structure {
 // Shared residue handling
 // ---------------------------------------------------------------------------
 
-/// Average mass of a residue in the chain, in dalton. Anything unrecognised
-/// counts as the mean over the twenty, which is close enough for a total.
-fn residue_mass(code: char) -> f32 {
-    match code {
+/// Average mass of a nucleotide in the strand, in dalton: its monophosphate
+/// less the water its bond releases.
+fn nucleotide_mass(name: &str) -> Option<f32> {
+    Some(match name.trim() {
+        "A" => 329.209,
+        "C" => 305.183,
+        "G" => 345.208,
+        "U" => 306.168,
+        "I" => 330.193,
+        // RNA has uracil in its place, so a bare T is read as DNA's.
+        "T" | "DT" => 304.193,
+        "DA" => 313.209,
+        "DC" => 289.184,
+        "DG" => 329.208,
+        "DU" => 290.168,
+        "DI" => 314.194,
+        _ => return None,
+    })
+}
+
+/// Average mass of an amino acid in the chain, in dalton.
+fn residue_mass(r: &Residue) -> f32 {
+    if r.name.trim().eq_ignore_ascii_case("MSE") {
+        // Read as a methionine, with selenium where its sulphur was.
+        return 178.0861;
+    }
+    match r.code {
+        'U' => 150.0379,
+        'O' => 237.2982,
         'A' => 71.0788,
         'R' => 156.1875,
         'N' => 114.1038,
@@ -1066,6 +1174,8 @@ pub struct Record<'a> {
     pub res_name: &'a str,
     pub res_seq: i32,
     pub ins: &'a str,
+    /// mmCIF's `label_asym_id`, where there is one.
+    pub label: &'a str,
     pub name: &'a str,
     pub element: Element,
     pub pos: [f32; 3],
@@ -1080,6 +1190,7 @@ impl Default for Record<'_> {
             res_name: "",
             res_seq: 0,
             ins: "",
+            label: "",
             name: "",
             element: Element::UNKNOWN,
             pos: [0.0; 3],
@@ -1109,6 +1220,20 @@ pub struct Builder {
     pub kinds: Vec<String>,
     pub format: Option<&'static str>,
     pub assemblies: Vec<crate::assembly::Assembly>,
+    /// What was left out, to be said when the file is opened.
+    pub notes: Vec<String>,
+}
+
+/// What to say of a trajectory whose atom count changes after `frames`.
+pub fn cut_short(frames: usize) -> String {
+    format!(
+        "Only the first {frames} {} read: the next has a different number of atoms.",
+        if frames == 1 {
+            "frame was"
+        } else {
+            "frames were"
+        }
+    )
 }
 
 impl Builder {
@@ -1178,10 +1303,20 @@ impl Builder {
             self.flush_residue();
             self.cur_res_key = Some((chain, r.res_name.to_string(), r.res_seq, r.ins.to_string()));
             self.chains[chain].residues.push(self.residues.len() as u32);
+            // Residues of one label run together, so its text is shared.
+            let label = (!r.label.is_empty()).then(|| {
+                self.residues
+                    .last()
+                    .and_then(|p| p.label.clone())
+                    .filter(|l| &**l == r.label)
+                    .unwrap_or_else(|| r.label.into())
+            });
             self.residues.push(Residue {
                 name: r.res_name.to_string(),
                 seq: r.res_seq,
+                ins: r.ins.chars().next(),
                 chain: chain as u16,
+                label,
                 ca: None,
                 n: None,
                 c: None,
@@ -1243,6 +1378,7 @@ impl Builder {
         structure.cell = self.cell;
         structure.kinds = self.kinds;
         structure.assemblies = self.assemblies;
+        structure.notes = self.notes;
         structure.bonds_inferred = self.bonds.is_empty();
         structure.bonds = if self.bonds.is_empty() {
             crate::bonds::infer(&self.atoms)
@@ -1259,7 +1395,11 @@ impl Builder {
             let n = self.atoms.len();
             let mut frames = vec![first];
             // A trajectory whose atom count changes partway is cut there.
+            let given = self.frames.len();
             frames.extend(self.frames.into_iter().take_while(|f| f.pos.len() == n));
+            if frames.len() <= given {
+                structure.notes.push(cut_short(frames.len()));
+            }
             if frames.len() > 1 {
                 structure.frames = Arc::new(frames);
             }

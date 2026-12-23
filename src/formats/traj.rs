@@ -7,8 +7,17 @@ use anyhow::{bail, Context, Result};
 use super::cell_from_parameters;
 use crate::protein::{Cell, Snapshot};
 
+/// What a trajectory file holds.
+pub struct Trajectory {
+    pub natoms: usize,
+    pub frames: Vec<Snapshot>,
+    /// Whether the file ends partway through a frame, as one still being
+    /// written or cut off does: the whole ones before it are in `frames`.
+    pub cut: bool,
+}
+
 /// The atom count and every frame of a DCD file.
-pub fn dcd(bytes: &[u8]) -> Result<(usize, Vec<Snapshot>)> {
+pub fn dcd(bytes: &[u8]) -> Result<Trajectory> {
     // Fortran records: a length, the data, the length again. The first
     // record is 84 bytes, which says which way round the numbers are.
     let little = match bytes.get(..4) {
@@ -24,18 +33,19 @@ pub fn dcd(bytes: &[u8]) -> Result<(usize, Vec<Snapshot>)> {
             i32::from_be_bytes(a)
         }
     };
-    let mut at = 0usize;
-    let mut record = || -> Option<&[u8]> {
-        let len = int(bytes.get(at..at + 4)?) as usize;
-        let body = bytes.get(at + 4..at + 4 + len)?;
-        if bytes.get(at + 4 + len..at + 8 + len).map(int) != Some(len as i32) {
+    let at = std::cell::Cell::new(0usize);
+    let record = || -> Option<&[u8]> {
+        let start = at.get();
+        let len = usize::try_from(int(bytes.get(start..start + 4)?)).ok()?;
+        let body = bytes.get(start + 4..start + 4 + len)?;
+        if bytes.get(start + 4 + len..start + 8 + len).map(int) != Some(len as i32) {
             return None;
         }
-        at += len + 8;
+        at.set(start + len + 8);
         Some(body)
     };
     let head = record().context("the DCD header is truncated")?;
-    if &head[..4] != b"CORD" {
+    if head.len() < 84 || &head[..4] != b"CORD" {
         bail!("not a DCD file of coordinates");
     }
     let control: Vec<i32> = head[4..84].chunks_exact(4).map(int).collect();
@@ -64,7 +74,10 @@ pub fn dcd(bytes: &[u8]) -> Result<(usize, Vec<Snapshot>)> {
             .collect()
     };
     let mut frames = Vec::new();
+    // Where the last whole frame ends.
+    let mut whole;
     loop {
+        whole = at.get();
         let cell = if has_cell {
             let Some(b) = record() else { break };
             let v: Vec<f64> = b
@@ -102,7 +115,11 @@ pub fn dcd(bytes: &[u8]) -> Result<(usize, Vec<Snapshot>)> {
     if frames.is_empty() {
         bail!("the DCD file has no frames");
     }
-    Ok((natoms, frames))
+    Ok(Trajectory {
+        natoms,
+        frames,
+        cut: whole < bytes.len(),
+    })
 }
 
 /// CHARMM's cell record: A, γ, B, β, α, C, the angles as degrees or, from
@@ -123,62 +140,82 @@ fn dcd_cell(v: &[f64]) -> Option<Cell> {
 }
 
 /// The atom count and every frame of an XTC file, in ångström.
-pub fn xtc(bytes: &[u8]) -> Result<(usize, Vec<Snapshot>)> {
-    let mut r = Xdr { bytes, at: 0 };
+pub fn xtc(bytes: &[u8]) -> Result<Trajectory> {
+    let mut r = Xdr {
+        bytes,
+        at: 0,
+        cut: false,
+    };
     let mut frames = Vec::new();
-    let mut natoms = 0;
+    let mut natoms = None;
     while r.at < bytes.len() {
-        if r.int()? != 1995 {
-            bail!("not an XTC file, or a frame in it is damaged");
+        match xtc_frame(&mut r, &mut natoms) {
+            Ok(f) => frames.push(f),
+            // The end of the file, not damage within it.
+            Err(_) if r.cut && !frames.is_empty() => break,
+            Err(e) => return Err(e),
         }
-        let n = r.int()? as usize;
-        if frames.is_empty() {
-            natoms = n;
-        } else if n != natoms {
-            bail!("the atom count changes partway through the XTC file");
-        }
-        let _step = r.int()?;
-        let _time = r.float()?;
-        let b: Vec<f32> = (0..9).map(|_| r.float()).collect::<Result<_>>()?;
-        let cell = (b[0] > 0.0).then(|| Cell {
-            origin: [0.0; 3],
-            vectors: [
-                [b[0] * 10.0, b[1] * 10.0, b[2] * 10.0],
-                [b[3] * 10.0, b[4] * 10.0, b[5] * 10.0],
-                [b[6] * 10.0, b[7] * 10.0, b[8] * 10.0],
-            ],
-        });
-        let coords = xtc_coords(&mut r, natoms)?;
-        let pos = coords
-            .chunks_exact(3)
-            .map(|c| [c[0] * 10.0, c[1] * 10.0, c[2] * 10.0])
-            .collect();
-        frames.push(Snapshot {
-            step: None,
-            pos,
-            cell,
-        });
     }
     if frames.is_empty() {
         bail!("the XTC file has no frames");
     }
-    Ok((natoms, frames))
+    Ok(Trajectory {
+        natoms: natoms.unwrap_or(0),
+        frames,
+        cut: r.cut,
+    })
+}
+
+/// The next frame, which has as many atoms as the first did.
+fn xtc_frame(r: &mut Xdr, natoms: &mut Option<usize>) -> Result<Snapshot> {
+    if r.int()? != 1995 {
+        bail!("not an XTC file, or a frame in it is damaged");
+    }
+    let n = r.count()?;
+    if *natoms.get_or_insert(n) != n {
+        bail!("the atom count changes partway through the XTC file");
+    }
+    let _step = r.int()?;
+    let _time = r.float()?;
+    let b: Vec<f32> = (0..9).map(|_| r.float()).collect::<Result<_>>()?;
+    let cell = (b[0] > 0.0).then(|| Cell {
+        origin: [0.0; 3],
+        vectors: [
+            [b[0] * 10.0, b[1] * 10.0, b[2] * 10.0],
+            [b[3] * 10.0, b[4] * 10.0, b[5] * 10.0],
+            [b[6] * 10.0, b[7] * 10.0, b[8] * 10.0],
+        ],
+    });
+    let coords = xtc_coords(r, n)?;
+    let pos = coords
+        .chunks_exact(3)
+        .map(|c| [c[0] * 10.0, c[1] * 10.0, c[2] * 10.0])
+        .collect();
+    Ok(Snapshot {
+        step: None,
+        pos,
+        cell,
+    })
 }
 
 /// XDR: big-endian, in four-byte words.
 struct Xdr<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// Whether something was asked for past the end.
+    cut: bool,
 }
 
 impl Xdr<'_> {
     fn word(&mut self) -> Result<[u8; 4]> {
-        let w = self
-            .bytes
-            .get(self.at..self.at + 4)
-            .context("the XTC file is truncated")?;
-        self.at += 4;
-        Ok(w.try_into().unwrap())
+        Ok(self.opaque(4)?.try_into().unwrap())
+    }
+
+    /// A number of things, which is not less than none.
+    fn count(&mut self) -> Result<usize> {
+        usize::try_from(self.int()?)
+            .ok()
+            .context("an XTC frame is damaged")
     }
 
     fn int(&mut self) -> Result<i32> {
@@ -190,10 +227,10 @@ impl Xdr<'_> {
     }
 
     fn opaque(&mut self, n: usize) -> Result<&[u8]> {
-        let b = self
-            .bytes
-            .get(self.at..self.at + n)
-            .context("the XTC file is truncated")?;
+        let Some(b) = self.bytes.get(self.at..self.at + n) else {
+            self.cut = true;
+            bail!("the XTC file is truncated");
+        };
         self.at += n.div_ceil(4) * 4;
         Ok(b)
     }
@@ -314,7 +351,7 @@ fn sizeofints(sizes: [i32; 3]) -> u32 {
 /// One frame's coordinates, in nanometres, as xdrfile's
 /// `xdrfile_decompress_coord_float` reads them.
 fn xtc_coords(r: &mut Xdr, natoms: usize) -> Result<Vec<f32>> {
-    let lsize = r.int()? as usize;
+    let lsize = r.count()?;
     if lsize != natoms {
         bail!("an XTC frame has the wrong number of atoms");
     }
@@ -324,7 +361,13 @@ fn xtc_coords(r: &mut Xdr, natoms: usize) -> Result<Vec<f32>> {
     let precision = r.float()?;
     let minint = [r.int()?, r.int()?, r.int()?];
     let maxint = [r.int()?, r.int()?, r.int()?];
-    let sizeint: [i32; 3] = std::array::from_fn(|k| maxint[k] - minint[k] + 1);
+    let mut sizeint = [0i32; 3];
+    for k in 0..3 {
+        sizeint[k] = i32::try_from(i64::from(maxint[k]) - i64::from(minint[k]) + 1)
+            .ok()
+            .filter(|&n| n > 0)
+            .context("an XTC frame is damaged")?;
+    }
     let (bitsize, bitsizeint) = if sizeint.iter().any(|&s| s > 0xffffff) {
         (0, sizeint.map(sizeofint))
     } else {
@@ -337,7 +380,7 @@ fn xtc_coords(r: &mut Xdr, natoms: usize) -> Result<Vec<f32>> {
     let mut smaller = MAGICINTS[FIRSTIDX.max(smallidx - 1)] / 2;
     let mut smallnum = MAGICINTS[smallidx] / 2;
     let mut sizesmall = [MAGICINTS[smallidx]; 3];
-    let count = r.int()? as usize;
+    let count = r.count()?;
     let data = r.opaque(count)?;
     let mut bits = Bits {
         bytes: data,
@@ -346,10 +389,14 @@ fn xtc_coords(r: &mut Xdr, natoms: usize) -> Result<Vec<f32>> {
         lastbyte: 0,
     };
     let inv = 1.0 / precision;
-    let mut out = Vec::with_capacity(lsize * 3);
+    // No atom takes less than a bit.
+    let mut out = Vec::with_capacity(lsize.min(data.len() * 8) * 3);
     let mut run: i32 = 0;
     let mut i = 0;
     while i < lsize {
+        if bits.at > data.len() {
+            bail!("an XTC frame ends early");
+        }
         let mut this = if bitsize == 0 {
             [
                 bits.take(bitsizeint[0]),
@@ -361,7 +408,7 @@ fn xtc_coords(r: &mut Xdr, natoms: usize) -> Result<Vec<f32>> {
         };
         i += 1;
         for k in 0..3 {
-            this[k] += minint[k];
+            this[k] = this[k].wrapping_add(minint[k]);
         }
         let mut prev = this;
         let flag = bits.take(1);
@@ -377,7 +424,7 @@ fn xtc_coords(r: &mut Xdr, natoms: usize) -> Result<Vec<f32>> {
                 let mut small = bits.ints(smallidx as u32, sizesmall);
                 i += 1;
                 for j in 0..3 {
-                    small[j] += prev[j] - smallnum;
+                    small[j] = small[j].wrapping_add(prev[j]).wrapping_sub(smallnum);
                 }
                 if k == 0 {
                     // The first two of a run are written swapped, which packs
@@ -393,7 +440,7 @@ fn xtc_coords(r: &mut Xdr, natoms: usize) -> Result<Vec<f32>> {
             out.extend(this.iter().map(|&v| v as f32 * inv));
         }
         smallidx = (smallidx as i32 + is_smaller) as usize;
-        if smallidx >= MAGICINTS.len() {
+        if !(FIRSTIDX..MAGICINTS.len()).contains(&smallidx) {
             bail!("an XTC frame is damaged");
         }
         if is_smaller < 0 {
@@ -462,8 +509,12 @@ mod tests {
             vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
             vec![[1.5, 2.5, 3.5], [4.5, 5.5, 6.5]],
         ];
-        let (n, read) = dcd(&write_dcd(&frames)).unwrap();
-        assert_eq!(n, 2);
+        let Trajectory {
+            natoms,
+            frames: read,
+            cut,
+        } = dcd(&write_dcd(&frames)).unwrap();
+        assert_eq!((natoms, cut), (2, false));
         assert_eq!(read.len(), 2);
         assert_eq!(read[1].pos, frames[1]);
         let cell = read[0].cell.unwrap();
@@ -471,6 +522,81 @@ mod tests {
             (cell.vectors[0][0] - 20.0).abs() < 1e-4 && (cell.vectors[2][2] - 40.0).abs() < 1e-3
         );
         assert!(dcd(b"nothing of the sort").is_err());
+    }
+
+    /// Three frames of two atoms, few enough that XTC does not pack them.
+    fn small_xtc() -> Vec<u8> {
+        let mut b: Vec<u8> = Vec::new();
+        for f in 0..3i32 {
+            for v in [1995, 2, f] {
+                b.extend(v.to_be_bytes());
+            }
+            b.extend((f as f32).to_be_bytes());
+            for v in [2f32, 0., 0., 0., 2., 0., 0., 0., 2.] {
+                b.extend(v.to_be_bytes());
+            }
+            b.extend(2i32.to_be_bytes());
+            for v in [f as f32, 0., 0., 0.1, 0., 0.] {
+                b.extend(v.to_be_bytes());
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn a_file_cut_off_keeps_its_whole_frames() {
+        let b = small_xtc();
+        let whole = xtc(&b).unwrap();
+        assert_eq!((whole.frames.len(), whole.cut), (3, false));
+        assert_eq!(whole.frames[2].pos[0], [20.0, 0.0, 0.0]);
+        let each = b.len() / 3;
+        for short in [1, 8, each - 4, each - 1] {
+            let read = xtc(&b[..b.len() - short]).unwrap();
+            assert_eq!((read.frames.len(), read.cut), (2, true), "{short}");
+        }
+        // With none whole there is nothing to show.
+        assert!(xtc(&b[..each - 8]).is_err());
+        // Damage before the end is not a file cut off.
+        let mut bad = b.clone();
+        bad[each] = 7;
+        assert!(xtc(&bad).is_err());
+
+        let d = write_dcd(&vec![vec![[1.0, 2.0, 3.0]; 2]; 3]);
+        let read = dcd(&d[..d.len() - 5]).unwrap();
+        assert_eq!((read.frames.len(), read.cut), (2, true));
+    }
+
+    /// A packed frame, damaged every way one word can be, is an error or
+    /// some frame, and never a panic or a hang.
+    #[test]
+    fn a_damaged_frame_does_no_harm() {
+        let mut b: Vec<u8> = Vec::new();
+        for v in [1995, 12, 0, 0] {
+            b.extend(i32::to_be_bytes(v));
+        }
+        b.extend([0u8; 36]);
+        b.extend(12i32.to_be_bytes());
+        b.extend(1000f32.to_be_bytes());
+        // The least and most whole numbers, the small size, the length.
+        for v in [0, 0, 0, 500, 500, 500, 20, 64] {
+            b.extend(i32::to_be_bytes(v));
+        }
+        b.extend((0..64u8).map(|i| i.wrapping_mul(37)));
+        for at in (0..b.len()).step_by(4) {
+            for word in [i32::MIN, -1, 0, 1, 9, 72, 73, 0x7fff_ffff] {
+                let mut bad = b.clone();
+                bad[at..at + 4].copy_from_slice(&word.to_be_bytes());
+                let _ = xtc(&bad);
+            }
+        }
+        let d = write_dcd(&[vec![[1.0, 2.0, 3.0]; 2]]);
+        for at in (0..d.len() - 4).step_by(4) {
+            for word in [i32::MIN, -1, 0, i32::MAX] {
+                let mut bad = d.clone();
+                bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                let _ = dcd(&bad);
+            }
+        }
     }
 
     #[test]
@@ -503,7 +629,8 @@ mod tests {
             return;
         };
         let dir = std::path::Path::new(&dir);
-        let (n, frames) = xtc(&std::fs::read(dir.join("adk_oplsaa.xtc")).unwrap()).unwrap();
+        let read = xtc(&std::fs::read(dir.join("adk_oplsaa.xtc")).unwrap()).unwrap();
+        let (n, frames) = (read.natoms, read.frames);
         let gro = crate::formats::load_path(&dir.join("adk_oplsaa.gro")).unwrap();
         assert_eq!(n, gro.atoms.len());
         let worst = gro
@@ -517,7 +644,8 @@ mod tests {
             frames.len()
         );
         assert!(worst < 0.011, "{worst}");
-        let (dn, dframes) = dcd(&std::fs::read(dir.join("adk_dims.dcd")).unwrap()).unwrap();
+        let read = dcd(&std::fs::read(dir.join("adk_dims.dcd")).unwrap()).unwrap();
+        let (dn, dframes) = (read.natoms, read.frames);
         let pdb = crate::formats::load_path(&dir.join("adk_open.pdb")).unwrap();
         // Bonded neighbours stay bonded: the first atom's nearest is close.
         let p = &dframes[0].pos;

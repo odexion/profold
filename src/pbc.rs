@@ -12,42 +12,155 @@ use crate::protein::{Cell, Structure};
 type V = [f32; 3];
 
 /// Fractional coordinates in a cell, and back.
-struct Frame {
+pub(crate) struct Frame {
     cell: Cell,
     /// Inverse of the cell's vectors as columns.
     inv: [[f32; 3]; 3],
+    /// The same lattice by shorter vectors, and how short a way through the
+    /// walls has to be, squared, to be known the shortest. `None` for a
+    /// rectangular cell, where rounding alone finds it.
+    skew: Option<Skew>,
+}
+
+struct Skew {
+    vectors: [V; 3],
+    inv: [[f32; 3]; 3],
+    sure: f32,
+}
+
+/// The lattice's vectors made as short as they go by taking whole ones from
+/// each other (Semaev's reduction): then the nearest image is one of those
+/// next to where rounding puts it.
+fn reduced(vectors: [V; 3]) -> [V; 3] {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let mut v = vectors.map(|r| r.map(f64::from));
+    // Each round shortens the longest, so it ends; the bound is for cells
+    // that are not numbers.
+    for _ in 0..1000 {
+        v.sort_by(|a, b| dot(*a, *a).total_cmp(&dot(*b, *b)));
+        // The second against the first, then the third against both.
+        let k = (dot(v[1], v[0]) / dot(v[0], v[0])).round();
+        if k != 0.0 {
+            v[1] = std::array::from_fn(|i| v[1][i] - k * v[0][i]);
+            continue;
+        }
+        let (aa, ab, bb) = (dot(v[0], v[0]), dot(v[0], v[1]), dot(v[1], v[1]));
+        let (ca, cb) = (dot(v[2], v[0]), dot(v[2], v[1]));
+        let det = aa * bb - ab * ab;
+        let (y0, x0) = ((cb * aa - ca * ab) / det, (ca * bb - cb * ab) / det);
+        let mut best = v[2];
+        for dy in [y0.floor(), y0.ceil()] {
+            for dx in [x0.floor(), x0.ceil()] {
+                let c = std::array::from_fn(|i| v[2][i] - dx * v[0][i] - dy * v[1][i]);
+                if dot(c, c) < dot(best, best) * (1.0 - 1e-9) {
+                    best = c;
+                }
+            }
+        }
+        if best == v[2] {
+            break;
+        }
+        v[2] = best;
+    }
+    v.map(|r| r.map(|x| x as f32))
+}
+
+/// The matrix with a cell's vectors as columns.
+fn columns(v: &[V; 3]) -> [[f32; 3]; 3] {
+    std::array::from_fn(|i| std::array::from_fn(|j| v[j][i]))
+}
+
+fn combine(v: &[V; 3], f: V) -> V {
+    std::array::from_fn(|k| f[0] * v[0][k] + f[1] * v[1][k] + f[2] * v[2][k])
+}
+
+fn times(m: &[[f32; 3]; 3], d: V) -> V {
+    std::array::from_fn(|i| m[i][0] * d[0] + m[i][1] * d[1] + m[i][2] * d[2])
+}
+
+fn len2(d: V) -> f32 {
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
 }
 
 impl Frame {
-    fn new(cell: Cell) -> Option<Self> {
-        let m: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| cell.vectors[j][i]));
-        Some(Frame {
-            cell,
-            inv: inverse(m)?,
-        })
+    pub(crate) fn new(cell: Cell) -> Option<Self> {
+        let inv = inverse(columns(&cell.vectors))?;
+        let v = &cell.vectors;
+        let square = |a: V, b: V| {
+            let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            d * d <= 1e-10 * len2(a) * len2(b)
+        };
+        let skew = if square(v[0], v[1]) && square(v[0], v[2]) && square(v[1], v[2]) {
+            None
+        } else {
+            let vectors = reduced(cell.vectors);
+            Some(Skew {
+                inv: inverse(columns(&vectors))?,
+                // Half the lattice's shortest step: nothing nearer than that
+                // has a nearer image.
+                sure: vectors.map(len2).into_iter().fold(f32::MAX, f32::min) * 0.25,
+                vectors,
+            })
+        };
+        Some(Frame { cell, inv, skew })
     }
 
-    fn fractional(&self, p: V) -> V {
+    /// How far apart each pair of opposite walls is.
+    pub(crate) fn heights(&self) -> V {
+        // A row of the inverse is the wall's normal over that distance.
+        self.inv.map(|r| 1.0 / len2(r).sqrt())
+    }
+
+    pub(crate) fn fractional(&self, p: V) -> V {
         let d = std::array::from_fn::<f32, 3, _>(|k| p[k] - self.cell.origin[k]);
-        std::array::from_fn(|i| {
-            self.inv[i][0] * d[0] + self.inv[i][1] * d[1] + self.inv[i][2] * d[2]
-        })
+        times(&self.inv, d)
     }
 
     /// `f` cell vectors' worth of displacement.
-    fn shift(&self, f: V) -> V {
-        let v = &self.cell.vectors;
-        std::array::from_fn(|k| f[0] * v[0][k] + f[1] * v[1][k] + f[2] * v[2][k])
+    pub(crate) fn shift(&self, f: V) -> V {
+        combine(&self.cell.vectors, f)
     }
 
     /// The shortest way from `a` to `b` through the walls.
+    #[inline]
     fn nearest(&self, a: V, b: V) -> V {
-        let d: V = std::array::from_fn(|k| b[k] - a[k]);
-        let f: V = std::array::from_fn(|i| {
-            self.inv[i][0] * d[0] + self.inv[i][1] * d[1] + self.inv[i][2] * d[2]
-        });
-        let s = self.shift(f.map(|x| x.round()));
-        std::array::from_fn(|k| d[k] - s[k])
+        self.shortest(std::array::from_fn(|k| b[k] - a[k]))
+    }
+
+    /// The shortest displacement that whole cells away from `d` amount to.
+    #[inline]
+    pub(crate) fn shortest(&self, d: V) -> V {
+        match &self.skew {
+            None => less(d, self.shift(times(&self.inv, d).map(f32::round))),
+            Some(skew) => skew.shortest(d),
+        }
+    }
+}
+
+fn less(d: V, s: V) -> V {
+    std::array::from_fn(|k| d[k] - s[k])
+}
+
+impl Skew {
+    // Kept out of line, so that upright cells' loops stay tight.
+    #[inline(never)]
+    fn shortest(&self, d: V) -> V {
+        // In a skewed cell the rounded place may be next to the nearest.
+        let whole = times(&self.inv, d).map(f32::round);
+        let near = less(d, combine(&self.vectors, whole));
+        if len2(near) <= self.sure {
+            return near;
+        }
+        let mut best = near;
+        for n in 0..27 {
+            let step = [n % 3, n / 3 % 3, n / 9].map(|k| k as f32 - 1.0);
+            let other = less(near, combine(&self.vectors, step));
+            // By more than rounding, so a tie stays where it was.
+            if len2(other) < len2(best) * (1.0 - 1e-5) {
+                best = other;
+            }
+        }
+        best
     }
 }
 
@@ -116,48 +229,43 @@ pub fn wrap(s: &mut Structure) -> Result<()> {
 
 /// The runs of atoms that belong together, each in an order where every
 /// atom after the first is near one before it: a polymer's chains residue
-/// by residue, and otherwise what bonds join.
-fn molecules(s: &Structure) -> Vec<Vec<(usize, usize)>> {
+/// by residue, and otherwise what `bonds` join.
+fn molecules(s: &Structure, bonds: &[[u32; 2]]) -> Vec<Vec<(usize, usize)>> {
     let n = s.atoms.len();
     let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &[a, b] in &s.bonds {
+    for &[a, b] in bonds {
         neighbours[a as usize].push(b as usize);
         neighbours[b as usize].push(a as usize);
     }
     // A polymer chain's atoms, residue after residue, are each placed after
-    // the one before them, as a chain runs.
+    // the one before them, as a chain runs. The water and ligands a file
+    // lists under the chain's letter are molecules of their own.
     let mut placed = vec![false; n];
     let mut out = Vec::new();
     if s.has_polymer() {
         let by_residue = s.atoms_by_residue();
         for chain in &s.chains {
-            let polymer = chain
-                .residues
-                .iter()
-                .any(|&r| !s.residues[r as usize].outside_polymer());
-            if !polymer {
-                continue;
-            }
             let atoms: Vec<usize> = chain
                 .residues
                 .iter()
+                .filter(|&&r| !s.residues[r as usize].outside_polymer())
                 .flat_map(|&r| by_residue.of(r as usize).iter().map(|&a| a as usize))
                 .collect();
             let run: Vec<(usize, usize)> = atoms.windows(2).map(|w| (w[0], w[1])).collect();
             for &a in &atoms {
                 placed[a] = true;
             }
-            out.push(run);
+            if !run.is_empty() {
+                out.push(run);
+            }
         }
     }
-    // Everything else by its bonds, breadth first from each unplaced atom.
-    for root in 0..n {
-        if placed[root] {
-            continue;
-        }
-        placed[root] = true;
+    // Everything else by its bonds, breadth first: what is bound to a
+    // polymer from there, a sugar or a modified residue, then the rest from
+    // each unplaced atom.
+    let mut grow = |from: Vec<usize>, placed: &mut Vec<bool>| {
         let mut run = Vec::new();
-        let mut queue = std::collections::VecDeque::from([root]);
+        let mut queue = std::collections::VecDeque::from(from);
         while let Some(a) = queue.pop_front() {
             for &b in &neighbours[a] {
                 if !placed[b] {
@@ -170,6 +278,14 @@ fn molecules(s: &Structure) -> Vec<Vec<(usize, usize)>> {
         if !run.is_empty() {
             out.push(run);
         }
+    };
+    let polymer = (0..n).filter(|&a| placed[a]).collect();
+    grow(polymer, &mut placed);
+    for root in 0..n {
+        if !placed[root] {
+            placed[root] = true;
+            grow(vec![root], &mut placed);
+        }
     }
     out
 }
@@ -177,7 +293,17 @@ fn molecules(s: &Structure) -> Vec<Vec<(usize, usize)>> {
 /// Molecules cut by the walls put back together, each atom placed next to
 /// the one it follows, wherever the first of them lies.
 pub fn make_whole(s: &mut Structure) -> Result<()> {
-    let runs = molecules(s);
+    // Bonds worked out from distance miss those the walls cut, which are the
+    // ones wanted here, so they are worked out again through the walls.
+    let runs = match s.cell {
+        Some(base) if s.bonds_inferred => {
+            let (first, cell) = first_frame(s, base);
+            let mut bonds = crate::bonds::infer_periodic(&first, &cell);
+            bonds.extend(&s.bonds);
+            molecules(s, &bonds)
+        }
+        _ => molecules(s, &s.bonds),
+    };
     each_frame(s, |pos, frame| {
         for run in &runs {
             for &(from, to) in run {
@@ -185,7 +311,24 @@ pub fn make_whole(s: &mut Structure) -> Result<()> {
                 pos[to] = std::array::from_fn(|k| pos[from][k] + d[k]);
             }
         }
-    })
+    })?;
+    if let (Some(base), true) = (s.cell, s.bonds_inferred) {
+        s.bonds = crate::bonds::infer(&first_frame(s, base).0);
+    }
+    Ok(())
+}
+
+/// The atoms as the first frame has them, which bonds are worked out from,
+/// and that frame's cell.
+fn first_frame(s: &Structure, base: Cell) -> (Vec<crate::protein::Atom>, Cell) {
+    let mut atoms = s.atoms.clone();
+    let Some(first) = s.frames.first() else {
+        return (atoms, base);
+    };
+    for (a, p) in atoms.iter_mut().zip(&first.pos) {
+        a.pos = *p;
+    }
+    (atoms, first.cell.unwrap_or(base))
 }
 
 /// A trajectory followed through the walls: each atom goes on from where it
@@ -220,6 +363,17 @@ pub fn unwrap_in_time(s: &mut Structure) -> Result<()> {
     Ok(())
 }
 
+/// The most a replicated structure may take up.
+const MOST_BYTES: u64 = 8_000_000_000;
+
+/// About how much memory `copies` of a structure's atoms take: their
+/// positions and properties in every frame, and the atoms themselves.
+fn replicated_bytes(s: &Structure, copies: usize) -> u64 {
+    let props: usize = s.props.iter().map(|p| 4 * p.frames.len().max(1)).sum();
+    let each = std::mem::size_of::<crate::protein::Atom>() + 12 * s.frames.len() + props;
+    (s.atoms.len() as u64) * (copies as u64) * (each as u64)
+}
+
 /// The cell and everything in it repeated `n[0]` by `n[1]` by `n[2]`
 /// times, its copies laid out along its own vectors, every frame alike.
 /// The cell grows to hold them all.
@@ -227,11 +381,24 @@ pub fn replicate(s: &Structure, n: [usize; 3]) -> Result<Structure> {
     let Some(base) = s.cell else {
         bail!("there is no cell")
     };
-    if n.iter().any(|&k| k == 0) || n.iter().product::<usize>() > 1000 {
+    if n.iter().any(|&k| !(1..=1000).contains(&k)) || n.iter().product::<usize>() > 1000 {
         bail!("between 1 and 1000 copies, in all");
     }
-    if s.chains.len() * n.iter().product::<usize>() > u16::MAX as usize {
+    let copies = n.iter().product::<usize>();
+    if s.chains.len() * copies > u16::MAX as usize {
         bail!("too many chains to copy");
+    }
+    // Every frame's positions are copied, so a long trajectory grows by its
+    // length too: told before the memory is gone rather than after.
+    let size = replicated_bytes(s, copies);
+    if size > MOST_BYTES || s.atoms.len() * copies > u32::MAX as usize {
+        bail!(
+            "{copies} copies of {} atoms over {} frames would take about {:.0} GB of memory; \
+             make fewer copies, or save the frame shown and copy that",
+            s.atoms.len(),
+            s.frame_count(),
+            size as f64 / 1e9
+        );
     }
     let images: Vec<[f32; 3]> = (0..n[0])
         .flat_map(|a| {
@@ -286,6 +453,10 @@ pub fn replicate(s: &Structure, n: [usize; 3]) -> Result<Structure> {
                     offset(r.o, k),
                 );
                 (r.nucleic, r.base) = (offset(r.nucleic, k), offset(r.base, k));
+                if k > 0 {
+                    // The file's name for a chain is the first copy's.
+                    r.label = None;
+                }
                 r
             })
         })
@@ -311,7 +482,6 @@ pub fn replicate(s: &Structure, n: [usize; 3]) -> Result<Structure> {
     // instead, and from the last copy wraps round the new cell as it wrapped
     // round the old.
     let frame = Frame::new(base);
-    let len2 = |d: V| d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
     let through: Vec<[i64; 3]> = s
         .bonds
         .iter()
@@ -321,10 +491,10 @@ pub fn replicate(s: &Structure, n: [usize; 3]) -> Result<Structure> {
             };
             let (pa, pb) = (s.atoms[a as usize].pos, s.atoms[b as usize].pos);
             let direct: V = std::array::from_fn(|k| pb[k] - pa[k]);
-            // Whole cells between them, and the bond the short way round.
-            let (fa, fb) = (frame.fractional(pa), frame.fractional(pb));
-            let m: [i64; 3] = std::array::from_fn(|i| (fb[i] - fa[i]).round() as i64);
+            // The bond the short way round, and the whole cells that saves.
             let shortcut = frame.nearest(pa, pb);
+            let saved = std::array::from_fn(|k| direct[k] - shortcut[k]);
+            let m = times(&frame.inv, saved).map(|x| x.round() as i64);
             // A bond as long one way as the other, half a cell, stays put.
             if len2(shortcut) < len2(direct) * (1.0 - 1e-4) {
                 m
@@ -538,5 +708,116 @@ ITEM: ATOMS id type x y z c_pe
         // Atom 1 of the first copy, at 9.5, to atom 2 of the second, at
         // 10.2: straight across the seam, not through the new wall.
         assert!(close(r.atoms[3].pos, [10.2, 5.0, 5.0]));
+    }
+
+    /// Every chain's waters are listed under its letter, and are no part of
+    /// it: they stay where they are.
+    #[test]
+    fn a_chains_water_is_not_strung_out_after_it() {
+        let mut text = String::from(
+            "CRYST1   30.000   30.000   30.000  90.00  90.00  90.00 P 1           1\n",
+        );
+        let mut line = |name: &str, res: &str, n: usize, p: V, e: &str| {
+            text += &format!(
+                "ATOM      1 {name} {res} A{n:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00  0.00          {e:>2}\n",
+                p[0], p[1], p[2]
+            );
+        };
+        for i in 0..5 {
+            // The last two through the wall and back in at the other side.
+            line(
+                " CA ",
+                "GLY",
+                i + 1,
+                [(21.0 + 3.0 * i as f32) % 30.0, 5.0, 5.0],
+                " C",
+            );
+        }
+        let was: Vec<V> = (0..13 * 13 * 13)
+            .map(|i| [i * 5 % 13, i / 13 % 13, i / 169].map(|k| 0.5 + 2.25 * k as f32))
+            // Clear of the chain, which runs along y = z = 5.
+            .filter(|p: &V| (p[1] - 5.0).abs().max((p[2] - 5.0).abs()) > 2.0)
+            .collect();
+        for (i, p) in was.iter().enumerate() {
+            line(" O  ", "HOH", i + 10, *p, " O");
+        }
+        let mut s = crate::formats::load_bytes("a.pdb", text.into_bytes()).unwrap();
+        make_whole(&mut s).unwrap();
+        let chain: Vec<f32> = s.atoms[..5].iter().map(|a| a.pos[0]).collect();
+        assert_eq!(chain, [21.0, 24.0, 27.0, 30.0, 33.0]);
+        assert!(s.atoms[5..].iter().zip(&was).all(|(a, p)| close(a.pos, *p)));
+    }
+
+    #[test]
+    fn a_water_the_wall_cuts_is_mended_and_bonded() {
+        let gro = "w\n    3\n    1SOL     OW    1   0.010   0.500   0.500\n    1SOL    HW1    2   1.920   0.500   0.500\n    1SOL    HW2    3   0.030   0.590   0.500\n   2.00000   2.00000   2.00000\n";
+        let mut s = crate::formats::load_bytes("a.gro", gro.as_bytes().to_vec()).unwrap();
+        assert_eq!(s.bonds.len(), 1);
+        make_whole(&mut s).unwrap();
+        assert!(
+            close(s.atoms[1].pos, [-0.8, 5.0, 5.0]),
+            "{:?}",
+            s.atoms[1].pos
+        );
+        assert_eq!(sorted(&s.bonds), vec![[0, 1], [0, 2]]);
+    }
+
+    /// Against every image there is, in cells from upright to nearly flat.
+    #[test]
+    fn the_nearest_image_is_the_nearest_however_skewed_the_cell() {
+        for vectors in [
+            [[10.0, 0.0, 0.0], [0.0, 12.0, 0.0], [0.0, 0.0, 9.0]],
+            [[10.0, 0.0, 0.0], [5.0, 8.66, 0.0], [5.0, 2.89, 8.16]],
+            [[10.0, 0.0, 0.0], [9.0, 4.0, 0.0], [0.0, 0.0, 10.0]],
+            [[10.0, 0.0, 0.0], [-9.0, 4.0, 0.0], [8.0, -7.0, 5.0]],
+        ] {
+            let cell = Cell {
+                origin: [0.0; 3],
+                vectors,
+            };
+            let frame = Frame::new(cell).unwrap();
+            for i in 0..1000 {
+                let f = [i % 10, i / 10 % 10, i / 100].map(|k| k as f32 * 0.17 - 0.8);
+                let d = cell.to_cartesian(f);
+                let mut least = f32::MAX;
+                for a in -5..=5 {
+                    for b in -5..=5 {
+                        for c in -5..=5 {
+                            let s = cell.to_cartesian([a as f32, b as f32, c as f32]);
+                            least = least.min(len2(std::array::from_fn(|k| d[k] + s[k])));
+                        }
+                    }
+                }
+                let got = frame.shortest(d);
+                assert!(
+                    (len2(got) - least).abs() < 1e-3 * (1.0 + least),
+                    "{vectors:?} {f:?}"
+                );
+                // And whole cells from where it began.
+                let away = frame.fractional(std::array::from_fn(|k| got[k] - d[k]));
+                assert!(away.iter().all(|x| (x - x.round()).abs() < 1e-3));
+            }
+        }
+    }
+
+    #[test]
+    fn copies_past_what_memory_holds_are_refused() {
+        // 1000 atoms over 1000 frames, 10 × 10 × 10 times: twelve gigabytes.
+        let mut s = dump();
+        let atom = s.atoms[0];
+        s.atoms = vec![atom; 1000];
+        for p in &mut s.props {
+            p.values = vec![0.0; 1000];
+        }
+        let one = crate::protein::Snapshot {
+            step: None,
+            pos: vec![[0.0; 3]; 1000],
+            cell: s.cell,
+        };
+        s.frames = Arc::new(vec![one; 1000]);
+        let e = replicate(&s, [10, 10, 10]).err().unwrap().to_string();
+        assert!(e.contains("GB"), "{e}");
+        assert!(replicate(&s, [2, 1, 1]).is_ok());
+        assert!(replicate(&s, [usize::MAX, 2, 2]).is_err());
     }
 }

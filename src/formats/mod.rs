@@ -41,6 +41,19 @@ pub enum Format {
     Xsf,
 }
 
+/// The label of a structure's format as those it is set from spell it, for
+/// one read back from a session.
+pub fn label_named(name: &str) -> Option<&'static str> {
+    use Format::*;
+    [
+        Pdb, Pqr, Cif, Xyz, Gro, Mol2, Sdf, LammpsData, LammpsDump, Poscar, Cube, Xsf,
+    ]
+    .into_iter()
+    .map(Format::label)
+    .chain(["trajectory", "BinaryCIF"])
+    .find(|l| *l == name)
+}
+
 impl Format {
     pub fn label(self) -> &'static str {
         match self {
@@ -164,10 +177,7 @@ pub(crate) fn gunzip(bytes: Vec<u8>) -> Result<Vec<u8>> {
 
 /// Whether a file is a binary trajectory, DCD or XTC, by its name; and if so
 /// its atom count and frames.
-pub fn trajectory(
-    name: &str,
-    bytes: &[u8],
-) -> Option<Result<(usize, Vec<crate::protein::Snapshot>)>> {
+pub fn trajectory(name: &str, bytes: &[u8]) -> Option<Result<traj::Trajectory>> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".dcd") {
         Some(traj::dcd(bytes))
@@ -219,6 +229,7 @@ pub fn load_path(path: &Path) -> Result<Structure> {
             bail!("no atoms in {file_name}");
         }
         s.format = Some(Format::LammpsDump.label());
+        s.check_positions()?;
         return Ok(s);
     }
     let bytes =
@@ -239,7 +250,7 @@ pub fn load_bytes(name: &str, bytes: Vec<u8>) -> Result<Structure> {
         let text =
             bcif::to_mmcif(&bytes).with_context(|| format!("reading {name} as BinaryCIF"))?;
         let stem = lower.trim_end_matches(".gz").trim_end_matches(".bcif");
-        let mut s = cif::parse(&text, stem.to_string(), Source::File)?;
+        let mut s = parse(&text, Format::Cif, stem.to_string(), Source::File)?;
         if s.atoms.is_empty() {
             bail!("no atoms in {name}");
         }
@@ -260,8 +271,20 @@ pub fn load_bytes(name: &str, bytes: Vec<u8>) -> Result<Structure> {
     }
     if let Some(found) = trajectory(name, &bytes) {
         // On its own, a trajectory's atoms are anonymous beads.
-        let (n, frames) = found?;
-        return Ok(Structure::beads(name, n, frames));
+        let traj::Trajectory {
+            natoms,
+            frames,
+            cut,
+        } = found?;
+        let whole = frames.len();
+        let mut s = Structure::beads(name, natoms, frames);
+        if cut {
+            s.notes.push(format!(
+                "The file ends partway through a frame: the {whole} whole before it were read."
+            ));
+        }
+        s.check_positions()?;
+        return Ok(s);
     }
     let text = decode(bytes)?;
     let format = Format::from_name(name)
@@ -284,7 +307,7 @@ pub fn load_bytes(name: &str, bytes: Vec<u8>) -> Result<Structure> {
 }
 
 pub fn parse(text: &str, format: Format, id: String, source: Source) -> Result<Structure> {
-    match format {
+    let mut s = match format {
         Format::Pdb => pdb::parse(text, id, source),
         Format::Pqr => pdb::parse_pqr(text, id, source),
         Format::Cif => cif::parse(text, id, source),
@@ -297,17 +320,20 @@ pub fn parse(text: &str, format: Format, id: String, source: Source) -> Result<S
         Format::Poscar => poscar::parse(text, id, source),
         Format::Cube => cube::parse(text, id, source),
         Format::Xsf => xsf::parse(text, id, source),
-    }
+    }?;
+    s.check_positions()?;
+    Ok(s)
 }
 
 /// Dispatch on content rather than filename: SimpleFold, RCSB and AlphaFold all
 /// hand us slightly different things.
 pub fn parse_any(text: &str, id: String, source: Source) -> Result<Structure> {
-    if text.contains("_atom_site.") {
-        cif::parse(text, id, source)
+    let format = if text.contains("_atom_site.") {
+        Format::Cif
     } else {
-        pdb::parse(text, id, source)
-    }
+        Format::Pdb
+    };
+    parse(text, format, id, source)
 }
 
 // ---------------------------------------------------------------------------
@@ -371,6 +397,42 @@ pub fn guess_element(atom: &str, residue: &str) -> Element {
         }
     }
     Element::from_label(atom)
+}
+
+/// Which of its alternate locations each residue is read in: the first the
+/// file lists for it, whatever letter that goes by, so a residue has one of
+/// each atom and never none.
+#[derive(Default)]
+struct Conformers {
+    chosen: std::collections::HashMap<String, String>,
+}
+
+impl Conformers {
+    /// Whether an atom marked `alt` belongs to the residue as it is read.
+    fn takes(&mut self, chain: &str, seq: &str, ins: &str, alt: &str) -> bool {
+        if alt.is_empty() {
+            return true;
+        }
+        self.chosen
+            .entry(format!("{chain}/{seq}/{ins}"))
+            .or_insert_with(|| alt.to_string())
+            == alt
+    }
+}
+
+/// What to say of a file holding molecules besides the one shown.
+fn other_molecules(n: usize) -> String {
+    format!(
+        "The file holds {n} more {} than the one shown.",
+        if n == 1 { "molecule" } else { "molecules" }
+    )
+}
+
+/// Room for as many as a file says it has, but never more than its `bytes`
+/// could hold at two each: a count is only believed as far as there is a file
+/// to back it.
+fn room(count: usize, bytes: usize) -> usize {
+    count.min(bytes / 2 + 1)
 }
 
 /// The element named by a label, or by an atomic number written in its place.

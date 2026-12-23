@@ -8,11 +8,65 @@ use std::ops::Range;
 
 use anyhow::{bail, Result};
 
-use super::{cell_from_parameters, guess_element};
-use crate::protein::{Builder, Element, Record, Snapshot, Source, Structure};
+use super::{cell_from_parameters, guess_element, Conformers};
+use crate::protein::{three_to_one, Builder, Element, Record, Snapshot, Source, Structure};
+
+/// A residue number: decimal, or hybrid-36 past 9999, where A000 follows
+/// 9999 and a000 follows ZZZZ.
+fn residue_number(field: &str) -> Option<i32> {
+    if let Ok(n) = field.parse() {
+        return Some(n);
+    }
+    const LETTERS: i32 = 26 * 36 * 36 * 36;
+    let upper = field.bytes().next()?.is_ascii_uppercase();
+    let one_case = field.bytes().all(|c| {
+        c.is_ascii_digit() || (c.is_ascii_alphabetic() && c.is_ascii_uppercase() == upper)
+    });
+    if field.len() != 4 || !one_case || field.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let n = i32::from_str_radix(field, 36).ok()? - 10 * 36 * 36 * 36 + 10_000;
+    Some(if upper { n } else { n + LETTERS })
+}
+
+/// Whether a file that names no elements keeps to PDB's columns, where an
+/// atom's name is set so its element ends in the second: " CA " is an alpha
+/// carbon and "CA  " calcium. Names all set to the left say nothing.
+fn names_aligned(text: &str) -> bool {
+    !text
+        .lines()
+        .filter(|l| l.starts_with("ATOM  ") || l.starts_with("HETATM"))
+        .any(|l| {
+            let name = l.get(12..16).unwrap_or("");
+            let res = l.get(17..20).unwrap_or("").trim();
+            if name.trim_end().len() > 3 || !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                return false;
+            }
+            let amino = three_to_one(res) != 'X' && !matches!(res, "MSE" | "SEC");
+            amino || !Element::from_symbol(&name[..2]).is_known()
+        })
+}
+
+/// The element of an atom whose line does not say, from where its name sits.
+fn aligned_element(name: &str, res: &str) -> Option<Element> {
+    if three_to_one(res) != 'X' && !matches!(res, "MSE" | "SEC") {
+        return None;
+    }
+    let two = name
+        .get(..2)
+        .filter(|t| t.bytes().all(|c| c.is_ascii_alphabetic()))?;
+    // A name four long starts in the first column whatever its element.
+    if name.trim_end().len() > 3 && !matches!(two, "CL" | "BR" | "FE") {
+        return None;
+    }
+    Some(Element::from_symbol(two)).filter(|e| e.is_known())
+}
 
 pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
     let mut b = Builder::new("PDB");
+    let mut conformers = Conformers::default();
+    // Asked only of a file that leaves an element out.
+    let mut aligned: Option<bool> = None;
     b.assemblies = crate::assembly::from_pdb(text);
     let mut title = String::new();
     // Which model the lines belong to; past the first, only positions are kept.
@@ -67,9 +121,7 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
 
         // Crystal waters are kept, and hidden until asked for.
         let res_name = col(17..20);
-        // Keep only the first alternate location.
-        let alt = line.as_bytes().get(16).copied().unwrap_or(b' ');
-        if alt != b' ' && alt != b'A' {
+        if !conformers.takes(col(21..22), col(22..26), col(26..27), col(16..17)) {
             continue;
         }
         let (Ok(x), Ok(y), Ok(z)) = (
@@ -91,19 +143,22 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
             c => c,
         };
         let element = match col(76..78) {
-            "" => guess_element(atom_name, res_name),
+            "" => Some(line.get(12..16).unwrap_or(""))
+                .filter(|_| *aligned.get_or_insert_with(|| names_aligned(text)))
+                .and_then(|name| aligned_element(name, res_name))
+                .unwrap_or_else(|| guess_element(atom_name, res_name)),
             sym => Element::from_symbol(sym),
         };
         b.push(Record {
             chain,
             res_name,
-            res_seq: col(22..26).parse().unwrap_or(0),
+            res_seq: residue_number(col(22..26)).unwrap_or(0),
             ins: col(26..27),
             name: atom_name,
             element,
             pos: [x, y, z],
             b: col(60..66).parse().unwrap_or(0.0),
-            kind: 0,
+            ..Record::default()
         });
     }
     // A last model with no ENDMDL after it.

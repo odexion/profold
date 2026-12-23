@@ -213,10 +213,104 @@ pub fn classify(raw: &str) -> Input {
 /// Structures run to tens of megabytes, well past ureq's 10 MB default.
 const MAX_BODY: u64 = 256 * 1024 * 1024;
 
+/// How long a server may go without sending anything.
+const STALLED: Duration = Duration::from_secs(60);
+
+/// What every request is made with: one that is never answered fails.
+pub(crate) fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| agent_waiting(STALLED))
+}
+
+fn agent_waiting(patience: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_resolve(Some(patience))
+        .timeout_connect(Some(patience.min(Duration::from_secs(30))))
+        .timeout_recv_response(Some(patience))
+        // However slowly it comes: `read_body` sees to one that stops. This
+        // ends the thread it leaves behind.
+        .timeout_recv_body(Some(Duration::from_secs(3600)))
+        .build()
+        .new_agent()
+}
+
+/// Read a response through, telling `each` how much has come so far, and
+/// failing once nothing has for a while.
+pub(crate) fn read_body(
+    resp: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    each: impl FnMut(u64),
+) -> Result<Vec<u8>> {
+    read_body_waiting(resp, limit, STALLED, each)
+}
+
+fn read_body_waiting(
+    resp: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    patience: Duration,
+    mut each: impl FnMut(u64),
+) -> Result<Vec<u8>> {
+    let total = content_length(&resp).unwrap_or(0);
+    let mut reader = resp.into_body().into_with_config().limit(limit).reader();
+    // Read on a thread of its own, since a read cannot be told to give up.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+    std::thread::spawn(move || loop {
+        let mut buf = vec![0u8; 256 * 1024];
+        let part = reader.read(&mut buf).map(|n| {
+            buf.truncate(n);
+            buf
+        });
+        let last = !matches!(&part, Ok(b) if !b.is_empty());
+        if tx.send(part).is_err() || last {
+            break;
+        }
+    });
+    // The length is the server's word, so not too much is set aside on it.
+    let mut out: Vec<u8> = Vec::with_capacity(total.min(16 << 20) as usize);
+    loop {
+        let part = rx.recv_timeout(patience).map_err(|_| {
+            anyhow!(
+                "the server stopped sending for {} s",
+                patience.as_secs().max(1)
+            )
+        })??;
+        if part.is_empty() {
+            return Ok(out);
+        }
+        out.extend_from_slice(&part);
+        each(out.len() as u64);
+    }
+}
+
+pub(crate) fn content_length(resp: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    resp.headers()
+        .get("content-length")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// Whether the server answered that there is no such thing, rather than
+/// failing to answer.
+fn not_found(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<ureq::Error>(),
+        Some(ureq::Error::StatusCode(404))
+    )
+}
+
+/// An error that says `missing` where the server has no such thing, and
+/// otherwise what went wrong.
+fn or_missing(missing: String) -> impl FnOnce(anyhow::Error) -> anyhow::Error {
+    move |e| if not_found(&e) { anyhow!(missing) } else { e }
+}
+
 /// Fetch a document, reporting progress against the content length when the
 /// server declares one.
 fn get(url: &str, tx: Option<&Sender<Event>>) -> Result<String> {
-    let mut resp = ureq::get(url)
+    let resp = agent()
+        .get(url)
         // UniProt serves gzip without a `content-encoding` header, which no
         // client can decode; ask for plain bytes instead.
         .header("accept-encoding", "identity")
@@ -224,25 +318,9 @@ fn get(url: &str, tx: Option<&Sender<Event>>) -> Result<String> {
         .call()
         .with_context(|| format!("requesting {url}"))?;
 
-    let total: Option<u64> = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
-
-    let mut reader = resp.body_mut().with_config().limit(MAX_BODY).reader();
-    let mut out: Vec<u8> = Vec::with_capacity(total.unwrap_or(64 * 1024) as usize);
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut read = 0u64;
+    let total = content_length(&resp);
     let mut last = Instant::now();
-
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        read += n as u64;
+    let out = read_body(resp, MAX_BODY, |read| {
         // Throttled, so a fast transfer does not flood the channel.
         if let Some(tx) = tx {
             if last.elapsed() > Duration::from_millis(80) {
@@ -250,7 +328,9 @@ fn get(url: &str, tx: Option<&Sender<Event>>) -> Result<String> {
                 let _ = tx.send(Event::Progress(Progress::bytes(read, total)));
             }
         }
-    }
+    })
+    .with_context(|| format!("downloading {url}"))?;
+    let read = out.len() as u64;
     if let Some(tx) = tx {
         let _ = tx.send(Event::Progress(Progress::bytes(read, total.or(Some(read)))));
     }
@@ -260,7 +340,7 @@ fn get(url: &str, tx: Option<&Sender<Event>>) -> Result<String> {
 pub fn fetch_pdb(id: &str, tx: &Sender<Event>) -> Result<Structure> {
     let _ = tx.send(Event::Stage(format!("Fetching {id} from the PDB")));
     let url = format!("https://files.rcsb.org/download/{id}.cif");
-    let text = get(&url, Some(tx)).map_err(|e| anyhow!("{id} not found in the PDB ({e})"))?;
+    let text = get(&url, Some(tx)).map_err(or_missing(format!("{id} not found in the PDB")))?;
     let _ = tx.send(Event::Stage("Reading structure".into()));
     parse_any(&text, id.to_string(), Source::Pdb)
 }
@@ -271,7 +351,7 @@ pub fn fetch_alphafold(acc: &str, tx: &Sender<Event>) -> Result<Structure> {
         &format!("https://alphafold.ebi.ac.uk/api/prediction/{acc}"),
         None,
     )
-    .map_err(|e| anyhow!("no AlphaFold model for {acc} ({e})"))?;
+    .map_err(or_missing(format!("no AlphaFold model for {acc}")))?;
     let json: serde_json::Value = serde_json::from_str(&meta)?;
     let entry = json
         .get(0)
@@ -320,12 +400,13 @@ pub fn fetch_pubchem(cid: u64, tx: &Sender<Event>) -> Result<Structure> {
     let base = format!("https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/{cid}");
     let text = match get(&format!("{base}/SDF?record_type=3d"), Some(tx)) {
         Ok(text) => text,
+        Err(e) if !not_found(&e) => return Err(e),
         Err(_) => {
             let _ = tx.send(Event::Log(format!(
                 "PubChem has no 3D conformer for CID {cid}; showing its 2D drawing."
             )));
             get(&format!("{base}/SDF?record_type=2d"), Some(tx))
-                .map_err(|e| anyhow!("CID {cid} not found in PubChem ({e})"))?
+                .map_err(or_missing(format!("CID {cid} not found in PubChem")))?
         }
     };
     let _ = tx.send(Event::Stage("Reading structure".into()));
@@ -382,6 +463,65 @@ impl Retrieval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that answers one request with `reply`, then says no more.
+    fn server(reply: String) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/x", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let _ = c.read(&mut [0u8; 4096]);
+            let _ = c.write_all(reply.as_bytes());
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        at
+    }
+
+    #[test]
+    fn a_server_that_falls_silent_is_given_up_on() {
+        let patience = Duration::from_millis(300);
+        let start = Instant::now();
+        // Before it answers.
+        let url = server(String::new());
+        assert!(agent_waiting(patience).get(&url).call().is_err());
+        // And partway through what it sends.
+        let url = server("HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\nhalf of".into());
+        let resp = agent_waiting(patience).get(&url).call().unwrap();
+        let mut seen = 0;
+        let e = read_body_waiting(resp, MAX_BODY, patience, |n| seen = n).unwrap_err();
+        assert!(e.to_string().contains("stopped sending"), "{e}");
+        assert_eq!(seen, 7);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_download_arrives_whole_whatever_length_it_claims() {
+        let url = server("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello".into());
+        assert_eq!(get(&url, None).unwrap(), "hello");
+        let url = server(
+            "HTTP/1.1 200 OK\r\ncontent-length: 9000000000000000\r\nconnection: close\r\n\r\nhi"
+                .into(),
+        );
+        let resp = agent_waiting(Duration::from_millis(300))
+            .get(&url)
+            .call()
+            .unwrap();
+        assert!(read_body_waiting(resp, MAX_BODY, Duration::from_millis(300), |_| {}).is_err());
+    }
+
+    /// PubChem being down is not PubChem having no conformer.
+    #[test]
+    fn only_a_404_means_there_is_no_such_thing() {
+        let status = |s: &str| {
+            let url = server(format!("HTTP/1.1 {s}\r\ncontent-length: 0\r\n\r\n"));
+            get(&url, None).unwrap_err()
+        };
+        assert!(not_found(&status("404 Not Found")));
+        let down = status("503 Service Unavailable");
+        assert!(!not_found(&down));
+        assert!(!format!("{:#}", or_missing("none".into())(down)).contains("none"));
+    }
 
     #[test]
     fn words_are_searched_and_residues_are_not() {

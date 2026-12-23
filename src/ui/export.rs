@@ -93,7 +93,7 @@ fn keep(o: &Options) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(p, o.to_json());
+    let _ = settings::write_whole(&p, o.to_json().as_bytes());
 }
 
 /// Seconds as minutes and seconds, to a tenth.
@@ -1741,11 +1741,16 @@ impl Viewer {
             anyhow::bail!("nothing has been recorded; use record, then record stop");
         }
         let (n, secs) = self.movie_length(&o);
+        let capped = if o.format == Format::Gif && o.fps > 50 {
+            "; GIFs play at most 50 fps"
+        } else {
+            ""
+        };
         if !self.export_movie(path.clone(), o, cx) {
             anyhow::bail!("could not start the film");
         }
         Ok(format!(
-            "making {} ({n} frames, {})",
+            "making {} ({n} frames, {}){capped}",
             path.display(),
             clock(secs)
         ))

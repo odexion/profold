@@ -30,6 +30,10 @@ pub struct Assembly {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
     pub chains: Vec<String>,
+    /// Where only some of those chains' residues are copied, the
+    /// `Residue::label`s of those that are: an mmCIF file may take a chain
+    /// without the ligands listed under its letter. Empty for all of them.
+    pub labels: Vec<String>,
     pub ops: Vec<Op>,
 }
 
@@ -51,7 +55,7 @@ impl Assembly {
         let covered: Vec<&String> = self.parts.iter().flat_map(|p| p.chains.iter()).collect();
         self.parts
             .iter()
-            .all(|p| p.ops.len() == 1 && identity(&p.ops[0]))
+            .all(|p| p.ops.len() == 1 && p.labels.is_empty() && identity(&p.ops[0]))
             && all.iter().all(|c| covered.contains(c))
             && covered.len() == all.len()
     }
@@ -160,6 +164,7 @@ pub fn from_pdb(text: &str) -> Vec<Assembly> {
             if let Some(a) = out.last_mut() {
                 a.parts.push(Part {
                     chains: split_chains(chains),
+                    labels: Vec::new(),
                     ops: Vec::new(),
                 });
             }
@@ -249,9 +254,15 @@ pub fn build(s: &Structure, a: &Assembly) -> Structure {
                 let mut residues = Vec::with_capacity(chain.residues.len());
                 for &r in &chain.residues {
                     let old = &s.residues[r as usize];
+                    let label = old.label.as_deref().unwrap_or("");
+                    if !part.labels.is_empty() && !part.labels.iter().any(|l| l == label) {
+                        continue;
+                    }
                     let new_r = out.residues.len() as u32;
                     let mut res = old.clone();
                     res.chain = new_chain;
+                    // The file's name for the chain stays with the original.
+                    res.label = None;
                     for &i in atoms_of.of(r as usize) {
                         let mut atom = s.atoms[i as usize];
                         atom.pos = apply(op, atom.pos);
@@ -287,6 +298,8 @@ pub fn build(s: &Structure, a: &Assembly) -> Structure {
             );
         }
     }
+    // The copies are further along the rainbow, and weigh more.
+    out.forget_derived();
     out
 }
 

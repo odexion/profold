@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use anyhow::{bail, Result};
 
-use crate::protein::{Builder, Cell, Element, Record, Snapshot, Source, Structure};
+use crate::protein::{cut_short, Builder, Cell, Element, Record, Snapshot, Source, Structure};
 
 fn strip_comment(line: &str) -> (&str, &str) {
     match line.split_once('#') {
@@ -44,12 +44,22 @@ struct Style {
 
 fn style(name: &str, sample: &[&str]) -> Style {
     let s = |kind, mol, x| Style { kind, mol, x };
+    // As `read_data` lists them; an accelerated style has the same columns.
+    let name = name
+        .split('/')
+        .next()
+        .filter(|n| !matches!(*n, "bpm" | "rheo"))
+        .unwrap_or(name);
     match name {
-        "atomic" => s(1, None, 2),
-        "charge" => s(1, None, 3),
+        "atomic" | "spin" | "tdpd" | "hybrid" => s(1, None, 2),
+        "charge" | "dipole" | "dielectric" | "dpd" | "mdpd" => s(1, None, 3),
         "molecular" | "bond" | "angle" => s(2, Some(1), 3),
         "full" => s(2, Some(1), 4),
-        "sphere" => s(1, None, 4),
+        "sphere" | "ellipsoid" | "body" | "peri" | "edpd" | "rheo" => s(1, None, 4),
+        "electron" | "sph" | "rheo/thermal" => s(1, None, 5),
+        "template" => s(1, Some(2), 5),
+        "line" | "tri" | "bpm/sphere" => s(2, Some(1), 5),
+        "smd" => s(1, Some(2), 10),
         _ => {
             // No style named: go by the number of columns, with three image
             // flags possibly on the end.
@@ -326,7 +336,9 @@ fn read_frames(text: &str, mut detail: bool) -> Result<Vec<DumpFrame>> {
             natoms = lines.next().unwrap_or("").trim().parse().unwrap_or(0);
         } else if item.starts_with("BOX BOUNDS") {
             let tilted = item.contains("xy");
-            let mut b = [[0.0f32; 3]; 3];
+            // Three edge vectors and a corner, for a box set any way round.
+            let general = item.contains("abc");
+            let mut b = [[0.0f32; 4]; 3];
             for row in &mut b {
                 let v: Vec<f32> = lines
                     .next()
@@ -334,11 +346,16 @@ fn read_frames(text: &str, mut detail: bool) -> Result<Vec<DumpFrame>> {
                     .split_whitespace()
                     .filter_map(|x| x.parse().ok())
                     .collect();
-                for (k, x) in v.iter().take(3).enumerate() {
+                for (k, x) in v.iter().take(4).enumerate() {
                     row[k] = *x;
                 }
             }
-            cell = if tilted {
+            cell = if general {
+                Cell {
+                    origin: b.map(|row| row[3]),
+                    vectors: b.map(|[x, y, z, _]| [x, y, z]),
+                }
+            } else if tilted {
                 // The bounds given are those of the tilted box's bounding box.
                 let (xy, xz, yz) = (b[0][2], b[1][2], b[2][2]);
                 let xlo = b[0][0] - 0.0f32.min(xy).min(xz).min(xy + xz);
@@ -353,12 +370,13 @@ fn read_frames(text: &str, mut detail: bool) -> Result<Vec<DumpFrame>> {
             let names: Vec<&str> = header.split_whitespace().collect();
             let cols = columns(&names)?;
             let last = cols.last();
+            let room = super::room(natoms, text.len());
             let mut frame = DumpFrame {
                 step: step.take(),
                 cell,
-                ids: Vec::with_capacity(natoms),
-                pos: Vec::with_capacity(natoms),
-                extra: vec![Vec::with_capacity(natoms); cols.extra.len()],
+                ids: Vec::with_capacity(room),
+                pos: Vec::with_capacity(room),
+                extra: vec![Vec::with_capacity(room); cols.extra.len()],
                 detail: Vec::new(),
             };
             for (i, line) in lines.by_ref().take(natoms).enumerate() {
@@ -630,6 +648,9 @@ fn parse_dump_chunks<S: AsRef<str>>(
             kind,
             ..Record::default()
         });
+    }
+    if ended {
+        b.notes.push(cut_short(frames.len() + 1));
     }
     b.frames = frames;
     if b.len() == 0 {

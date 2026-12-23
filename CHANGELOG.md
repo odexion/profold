@@ -19,10 +19,88 @@
   hint over it, and in the panel. It stays when both structures are hidden.
 
 ### Fixes
+
+Folding
 - **Folding installs again.** Apple's repository moved on to SimpleFold2,
   which profold does not drive, so setting folding up for the first time
   failed. It now takes the branch SimpleFold lives on, and replaces the
   wrong copy a failed attempt left behind.
+
+Files
+- **SD and MOL files with a blank title line open**, as RDKit writes them.
+- **Residues whose alternate locations are not lettered A keep their atoms**,
+  in PDB and mmCIF: the first one listed is shown.
+- **PDB export keeps residue numbers**, negative ones and those past 9999
+  (in hybrid-36) too, and insertion codes, which mmCIF export and labels now
+  carry as well. What does not fit the format's columns is refused, with a
+  word about mmCIF, rather than written wrong.
+- **mmCIF files give their cell**, so wrapping and copying work on them, and
+  exports write it.
+- **Assemblies copy each chain once** when a file lists a chain's polymer and
+  ligands apart.
+- VASP: an XDATCAR whose cell changes has the right cell and atoms in every
+  frame; velocities are no longer taken for a frame, and each of three
+  scale factors is used.
+- LAMMPS: every named atom style has its own columns, so dipoles with image
+  flags sit where they should; `BOX BOUNDS abc origin` boxes are read.
+- MOL2 files of different molecules with as many atoms are no longer frames
+  of the first.
+- Cube files: values such as `0.12-100` and orbital numbers over two lines.
+- PDB files without elements: FE, CL, BR, SE and the like are told from
+  where the name sits. Hybrid-36 residue numbers are read.
+- Extended XYZ: a bare flag before `Lattice=` no longer costs the cell.
+- An XTC trajectory cut off partway keeps its whole frames.
+- **What is left out is said**, under the search field: other molecules in the
+  file, a second element on a shared site, a space group whose symmetry the
+  file does not list, a trajectory that stops where its atom count changes.
+- Atoms at infinity are refused, and damaged files are reported as such.
+
+Results
+- **Polar contacts leave out atoms held together by bonds**, such as a
+  peptide's O and the next residue's N. Counts are lower: crambin has 129,
+  not 174.
+- **DNA, RNA, ligands and ions have their own masses** rather than 110 Da a
+  residue: ten nucleotides of poly-dA weigh 3.1 kDa, not 1.1.
+- **Make whole** leaves a chain's waters where they are, and mends molecules
+  cut by the wall when bonds are worked out from distance.
+- The nearest copy of an atom is the nearest in strongly skewed cells too.
+- Fitting frames no longer leaves the first frame's cell on screen.
+- Plots are always of the frames shown; now and then one belonged to frames
+  shown before.
+- Selections: `resi > 10` and `index < 5` work; `chain a` is chain a where
+  there is a chain A too; `sidechain` leaves out the backbone's hydrogens
+  and the oxygen a chain ends in.
+
+The view
+- Labels and undo no longer put things on another structure's atoms after an
+  assembly, copies or a comparison is shown. Rainbow colours run on through
+  an assembly's copies.
+- *Original* after looking into a site on a copy, and a colour typed with an
+  accent or a sign in it, no longer crash.
+- A trajectory opened over a wrapped structure stays when wrapping is turned
+  off, and is not taken for an overlay's; nor does a comparison go back to a
+  structure shown before it.
+- **Sessions keep** the cell, atom types, properties, bonds, helices and sheets, labels, a
+  predicted model's confidence and its aligned errors. The menu says what
+  they leave out: a trajectory's other frames, a map, an overlay.
+
+Films
+- PNG frames of a shorter film are no longer followed by an earlier, longer
+  one's last frames in the same folder.
+- `run.v2` makes `run.v2.gif`, not `run.gif`, and a film is never written over
+  one you did not name.
+- GIFs play at the speed asked for, up to 50 frames a second.
+
+Everything else
+- Downloads and updates give up on a server that falls silent, and a busy tab
+  says so when asked to open something else.
+- PubChem being unreachable is no longer taken for a compound with no 3D
+  shape.
+- Copies that would not fit in memory are refused.
+- Settings, sessions and exports are written whole or not at all. Two profolds
+  updating at once keep out of each other's way.
+- The Windows installer leaves entries such as `%USERPROFILE%\bin` in your PATH
+  as they are.
 
 ## 0.6.0 — 2026-12-22
 

@@ -59,7 +59,7 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
             // "Protein in water t= 0.00000 step= 0"; the time is not a name.
             title = header.split(" t=").next().unwrap_or("").trim().to_string();
         }
-        let mut frame = Vec::with_capacity(if first { 0 } else { n });
+        let mut frame = Vec::with_capacity(if first { 0 } else { super::room(n, text.len()) });
         let mut width = 8;
         for i in 0..n {
             let Some(line) = lines.next() else { break };

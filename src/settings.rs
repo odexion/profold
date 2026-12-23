@@ -102,8 +102,40 @@ pub fn remember(origin: &str) {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, serde_json::to_string_pretty(&*list).unwrap_or_default());
+        let text = serde_json::to_string_pretty(&*list).unwrap_or_default();
+        let _ = write_whole(&p, text.as_bytes());
     }
+}
+
+/// Write a file so that it is either all there or as it was before: beside
+/// it first, then moved into its place, so nothing that stops partway
+/// leaves half of one.
+pub fn write_whole(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // Through a link, what it points at is written, and the link stays.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let part = target.with_file_name(format!(
+        ".{name}.{}-{}.part",
+        std::process::id(),
+        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let moved = std::fs::File::create_new(&part).and_then(|mut f| {
+        f.write_all(contents)?;
+        f.sync_all()?;
+        if let Ok(m) = std::fs::metadata(&target) {
+            f.set_permissions(m.permissions())?;
+        }
+        drop(f);
+        std::fs::rename(&part, &target)
+    });
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&part);
+        // A folder that takes no new files may still let this one be written.
+        return std::fs::write(&target, contents);
+    }
+    Ok(())
 }
 
 /// A file of profold's own under `~/.profold`.
@@ -131,7 +163,7 @@ impl Settings {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, json);
+        let _ = write_whole(&p, json.as_bytes());
     }
 
     pub fn to_json(&self) -> String {
@@ -340,6 +372,10 @@ pub fn parse_rpm(text: &str) -> Option<f32> {
 /// "#ff8800", "ff8800" or the short "#f80".
 pub fn parse_hex(text: &str) -> Option<[f32; 3]> {
     let t = text.trim().trim_start_matches('#');
+    // Cut into pairs below, which only plain characters can be.
+    if !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let full: String = match t.len() {
         3 => t.chars().flat_map(|c| [c, c]).collect(),
         6 => t.to_string(),
@@ -395,6 +431,37 @@ pub fn rgb(c: [f32; 3]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_is_hex_digits_only() {
+        for t in ["€", "aébcd", "cafés", "#€", "+1+1+1", "12345", ""] {
+            assert_eq!(parse_hex(t), None, "{t}");
+        }
+        assert_eq!(parse_hex("#f80"), Some([1.0, 136.0 / 255.0, 0.0]));
+    }
+
+    #[test]
+    fn a_file_is_written_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("profold-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        write_whole(&path, b"one").unwrap();
+        write_whole(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(write_whole(&dir.join("no/such/folder"), b"x").is_err());
+        #[cfg(unix)]
+        {
+            // A link stays one, and what it points at is what changes.
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            write_whole(&link, b"three").unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read(&path).unwrap(), b"three");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn typed_values() {
