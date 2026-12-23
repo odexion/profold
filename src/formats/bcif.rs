@@ -68,7 +68,15 @@ impl Value {
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
+    /// How many arrays and maps the value being read is inside.
+    depth: usize,
 }
+
+/// Far deeper than BinaryCIF nests, and far shallower than the stack.
+const DEEPEST: usize = 64;
+
+/// More numbers than any column has: a run length claiming more is damage.
+const LONGEST: usize = 1 << 27;
 
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8]> {
@@ -88,6 +96,16 @@ impl Reader<'_> {
     }
 
     fn value(&mut self) -> Result<Value> {
+        if self.depth > DEEPEST {
+            bail!("the BinaryCIF file is nested too deep");
+        }
+        self.depth += 1;
+        let v = self.any();
+        self.depth -= 1;
+        v
+    }
+
+    fn any(&mut self) -> Result<Value> {
         let t = self.take(1)?[0];
         Ok(match t {
             0x00..=0x7f => Value::Int(t as i64),
@@ -272,7 +290,11 @@ fn decode(data: &Value) -> Result<Column> {
                     .ints()?;
                 let mut out = Vec::new();
                 for p in pairs.chunks_exact(2) {
-                    out.extend(std::iter::repeat_n(p[0], p[1].max(0) as usize));
+                    let n = p[1].max(0) as usize;
+                    if n > LONGEST - out.len() {
+                        bail!("a RunLength encoding is damaged");
+                    }
+                    out.extend(std::iter::repeat_n(p[0], n));
                 }
                 Column::Ints(out)
             }
@@ -286,7 +308,7 @@ fn decode(data: &Value) -> Result<Column> {
                     deltas
                         .into_iter()
                         .map(|d| {
-                            v += d;
+                            v = v.wrapping_add(d);
                             v
                         })
                         .collect(),
@@ -412,14 +434,20 @@ fn byte_array(b: &[u8], kind: i64) -> Result<Column> {
 
 /// The categories the mmCIF reader takes, written out as mmCIF text.
 pub fn to_mmcif(bytes: &[u8]) -> Result<String> {
-    const WANTED: [&str; 5] = [
+    const WANTED: [&str; 6] = [
         "_atom_site",
+        "_cell",
         "_struct",
         "_pdbx_struct_assembly",
         "_pdbx_struct_assembly_gen",
         "_pdbx_struct_oper_list",
     ];
-    let file = Reader { b: bytes, at: 0 }.value()?;
+    let file = Reader {
+        b: bytes,
+        at: 0,
+        depth: 0,
+    }
+    .value()?;
     let block = file
         .get("dataBlocks")
         .map(Value::array)
@@ -460,7 +488,7 @@ pub fn to_mmcif(bytes: &[u8]) -> Result<String> {
         }
         let cell = |(_, c, mask): &(String, Column, Option<Vec<i64>>), i: usize| match mask
             .as_ref()
-            .map(|m| m[i])
+            .and_then(|m| m.get(i).copied())
         {
             Some(1) => ".".to_string(),
             Some(2) => "?".to_string(),
@@ -561,6 +589,38 @@ mod tests {
             ),
         ]);
         assert_eq!(decode(&column).unwrap(), Column::Ints(vec![300]));
+    }
+
+    #[test]
+    fn a_damaged_file_is_an_error() {
+        // Lists within lists, far past what the stack would take.
+        assert!(to_mmcif(&vec![0x91; 1 << 20]).is_err());
+        let map = |pairs: Vec<(&str, Value)>| {
+            Value::Map(
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (Value::Str(k.into()), v))
+                    .collect(),
+            )
+        };
+        let runs: Vec<u8> = [7i32, i32::MAX]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let column = map(vec![
+            ("data", Value::Bin(runs)),
+            (
+                "encoding",
+                Value::Array(vec![
+                    map(vec![("kind", Value::Str("RunLength".into()))]),
+                    map(vec![
+                        ("kind", Value::Str("ByteArray".into())),
+                        ("type", Value::Int(3)),
+                    ]),
+                ]),
+            ),
+        ]);
+        assert!(decode(&column).is_err());
     }
 
     /// RCSB's BinaryCIF, downloaded into PROFOLD_TRAJ, reads as its mmCIF does.

@@ -5,6 +5,7 @@
 //! and its helices and strands frame by frame. Each is worked out only when
 //! asked for, over the atoms chosen.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -225,7 +226,13 @@ pub fn fit_frames(s: &mut Structure) -> anyhow::Result<()> {
     let first = positions(s, 0);
     let reference: Vec<[f64; 3]> = atoms.iter().map(|&i| first[i].map(f64::from)).collect();
     let frames = Arc::make_mut(&mut s.frames);
-    frames.par_iter_mut().skip(1).for_each(|f| {
+    frames.par_iter_mut().enumerate().for_each(|(t, f)| {
+        // A cell turned with the atoms would no longer be the box's; it goes,
+        // from the first frame too, which would otherwise show it for all.
+        f.cell = None;
+        if t == 0 {
+            return;
+        }
         let p: Vec<[f64; 3]> = atoms.iter().map(|&i| f.pos[i].map(f64::from)).collect();
         let (r, cp, cq) = crate::align::kabsch(&p, &reference);
         for v in f.pos.iter_mut() {
@@ -238,8 +245,6 @@ pub fn fit_frames(s: &mut Structure) -> anyhow::Result<()> {
                 (r[i][0] * d[0] + r[i][1] * d[1] + r[i][2] * d[2] + cq[i]) as f32
             });
         }
-        // A cell turned with the atoms would no longer be the box's; it goes.
-        f.cell = None;
     });
     s.cell = None;
     let at = s.frame;
@@ -347,11 +352,12 @@ pub fn measure(
         ),
         Measure::Contacts => {
             let polar: Vec<usize> = atoms.iter().copied().filter(|&i| polar(s, i)).collect();
+            let joined = joined(s, &polar);
             Plot::Time(
                 sampled
                     .par_iter()
                     .map(|&t| {
-                        let c = contacts(s, &positions(s, t), &polar) as f32;
+                        let c = contacts(s, &positions(s, t), &polar, &joined) as f32;
                         tick();
                         (t, c)
                     })
@@ -387,8 +393,38 @@ pub fn measure(
     (!stop()).then_some(plot)
 }
 
-/// Nitrogens and oxygens of different residues closer than `CONTACT`.
-fn contacts(s: &Structure, pos: &[[f32; 3]], polar: &[usize]) -> usize {
+/// Pairs of these atoms, the lower first, one or two bonds apart: held
+/// where they are by their bonds, as a peptide's O and the next N are.
+fn joined(s: &Structure, atoms: &[usize]) -> HashSet<[u32; 2]> {
+    let mut chosen = vec![false; s.atoms.len()];
+    for &i in atoms {
+        chosen[i] = true;
+    }
+    let mut near: Vec<Vec<u32>> = vec![Vec::new(); s.atoms.len()];
+    let mut out = HashSet::new();
+    let mut add = |a: u32, b: u32| {
+        if a != b && chosen[a as usize] && chosen[b as usize] {
+            out.insert([a.min(b), a.max(b)]);
+        }
+    };
+    for &[a, b] in &s.bonds {
+        add(a, b);
+        near[a as usize].push(b);
+        near[b as usize].push(a);
+    }
+    for list in &near {
+        for (k, &a) in list.iter().enumerate() {
+            for &b in &list[k + 1..] {
+                add(a, b);
+            }
+        }
+    }
+    out
+}
+
+/// Nitrogens and oxygens of different residues closer than `CONTACT`, but
+/// for those `joined` by bonds.
+fn contacts(s: &Structure, pos: &[[f32; 3]], polar: &[usize], joined: &HashSet<[u32; 2]>) -> usize {
     let at: Vec<[f32; 3]> = polar.iter().map(|&i| pos[i]).collect();
     let cells = CellList::new(&at, CONTACT / 2.0);
     (0..polar.len())
@@ -402,6 +438,7 @@ fn contacts(s: &Structure, pos: &[[f32; 3]], polar: &[usize]) -> usize {
                         && s.atoms[i].residue != s.atoms[j].residue
                         && (0..3).map(|k| (at[a][k] - at[b][k]).powi(2)).sum::<f32>()
                             < CONTACT * CONTACT
+                        && !joined.contains(&[i as u32, j as u32])
                 })
                 .count()
         })
@@ -753,7 +790,38 @@ mod tests {
             }
         }
         assert!(brute > 20);
-        assert_eq!(contacts(&s, &pos, &polar), brute);
+        assert_eq!(contacts(&s, &pos, &polar, &HashSet::new()), brute);
+    }
+
+    /// A peptide's O and the N of the next residue are 2.25 Å apart because
+    /// one carbon holds both: crambin's 45 peptide bonds are no contacts.
+    #[test]
+    fn atoms_held_together_by_bonds_are_not_in_contact() {
+        let s = crambin();
+        let pos: Vec<[f32; 3]> = s.atoms.iter().map(|a| a.pos).collect();
+        let polar: Vec<usize> = (0..pos.len()).filter(|&i| polar(&s, i)).collect();
+        let every = contacts(&s, &pos, &polar, &HashSet::new());
+        let joined = joined(&s, &polar);
+        assert_eq!(every - contacts(&s, &pos, &polar, &joined), 45);
+        for r in 0..45 {
+            let (o, n) = (s.residues[r].o.unwrap(), s.residues[r + 1].n.unwrap());
+            assert!(joined.contains(&[o.min(n), o.max(n)]));
+        }
+    }
+
+    #[test]
+    fn fitted_frames_have_no_cell_left() {
+        let melt = crate::samples::SAMPLES
+            .iter()
+            .find(|s| s.file.starts_with("lj-melt"))
+            .unwrap();
+        let mut s = crate::formats::load_bytes(melt.file, melt.bytes.to_vec()).unwrap();
+        assert!(s.cell.is_some());
+        fit_frames(&mut s).unwrap();
+        for i in [0, 1, 0] {
+            s.set_frame(i);
+            assert!(s.cell.is_none(), "frame {i}");
+        }
     }
 
     #[test]

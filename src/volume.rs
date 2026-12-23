@@ -247,7 +247,11 @@ pub fn mrc(b: &[u8]) -> Result<Volume> {
         o
     };
 
-    let count = dims[0] * dims[1] * dims[2];
+    let count = dims[0]
+        .checked_mul(dims[1])
+        .and_then(|n| n.checked_mul(dims[2]))
+        .filter(|&n| n <= b.len())
+        .ok_or_else(|| anyhow!("the map ends before its {nc} × {nr} × {ns} values"))?;
     let body = b
         .get(1024 + extended..)
         .ok_or_else(|| anyhow!("the extended header runs past the end"))?;
@@ -342,7 +346,10 @@ pub fn dx(text: &str) -> Result<Volume> {
     if deltas.len() != 3 {
         bail!("{} grid steps where three were expected", deltas.len());
     }
-    let count = counts.iter().product::<usize>();
+    let count = counts
+        .iter()
+        .try_fold(1usize, |n, &c| n.checked_mul(c))
+        .unwrap_or(usize::MAX);
     if data.len() < count {
         bail!("{} values for a grid of {count}", data.len());
     }

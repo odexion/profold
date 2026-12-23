@@ -872,51 +872,12 @@ fn plan_recorded(o: &Options, rec: &[Sample], fps: f32) -> Vec<Shot> {
 // Posing
 // ---------------------------------------------------------------------------
 
-fn inverse(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
-    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let d = 1.0 / det;
-    Some([
-        [
-            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * d,
-            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * d,
-            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * d,
-        ],
-        [
-            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * d,
-            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * d,
-            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * d,
-        ],
-        [
-            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * d,
-            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * d,
-            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * d,
-        ],
-    ])
-}
-
 /// How far `b` is from `a`, the short way round the cell where there is
 /// one: an atom that left one side and came back in at the other has moved
 /// a little, not across the box.
-fn displacement(a: [f32; 3], b: [f32; 3], cell: Option<&(Cell, [[f32; 3]; 3])>) -> [f32; 3] {
-    let mut d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    if let Some((c, inv)) = cell {
-        // Cartesian = vectors^T · fractional, so fractional = inv(vectors^T) · d,
-        // with `inv` that inverse.
-        let f: [f32; 3] =
-            std::array::from_fn(|i| inv[i][0] * d[0] + inv[i][1] * d[1] + inv[i][2] * d[2]);
-        let r = f.map(|x| x.round());
-        if r != [0.0; 3] {
-            for k in 0..3 {
-                d[k] -= r[0] * c.vectors[0][k] + r[1] * c.vectors[1][k] + r[2] * c.vectors[2][k];
-            }
-        }
-    }
-    d
+fn displacement(a: [f32; 3], b: [f32; 3], cell: Option<&crate::pbc::Frame>) -> [f32; 3] {
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    cell.map_or(d, |c| c.shortest(d))
 }
 
 /// Put `s` where a shot is along its trajectory: at a frame, or blended
@@ -942,10 +903,7 @@ pub fn pose(s: &mut Structure, shot: &Shot) {
         return;
     }
     let t = shot.t;
-    let cell = a.cell.and_then(|c| {
-        let vt: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| c.vectors[j][i]));
-        Some((c, inverse(vt)?))
-    });
+    let cell = a.cell.and_then(crate::pbc::Frame::new);
     for (atom, (pa, pb)) in s.atoms.iter_mut().zip(a.pos.iter().zip(&b.pos)) {
         let d = displacement(*pa, *pb, cell.as_ref());
         atom.pos = [pa[0] + d[0] * t, pa[1] + d[1] * t, pa[2] + d[2] * t];
@@ -1749,7 +1707,19 @@ fn sink(o: &Options, path: &Path, width: usize, height: usize) -> Result<Box<dyn
 
 struct Gif {
     encoder: image::codecs::gif::GifEncoder<std::io::BufWriter<std::fs::File>>,
-    delay: u32,
+    fps: u32,
+    next: u32,
+}
+
+/// How long a GIF shows frame `i`, in the hundredths of a second it counts
+/// in: a rate that does not divide them evenly has some frames a hundredth
+/// longer than others, so the film keeps its time. Most viewers draw
+/// anything quicker than two of them far slower instead, so 50 frames a
+/// second is the most there is.
+fn gif_delay(i: u32, fps: u32) -> u32 {
+    let fps = u64::from(fps.clamp(1, 50));
+    let at = |i: u64| (i * 100 + fps / 2) / fps;
+    (at(u64::from(i) + 1) - at(u64::from(i))) as u32
 }
 
 impl Gif {
@@ -1760,10 +1730,11 @@ impl Gif {
         );
         let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(file, 10);
         encoder.set_repeat(image::codecs::gif::Repeat::Infinite)?;
-        // GIF counts in hundredths of a second, and most viewers draw
-        // anything quicker than two of them far slower instead.
-        let delay = (1000 / fps.max(1)).max(20);
-        Ok(Gif { encoder, delay })
+        Ok(Gif {
+            encoder,
+            fps,
+            next: 0,
+        })
     }
 }
 
@@ -1780,8 +1751,9 @@ impl Sink for Gif {
             buffer,
             0,
             0,
-            image::Delay::from_numer_denom_ms(self.delay, 1),
+            image::Delay::from_numer_denom_ms(10 * gif_delay(self.next, self.fps), 1),
         ))?;
+        self.next += 1;
         Ok(())
     }
 
@@ -2022,8 +1994,20 @@ impl Drop for Staging {
     }
 }
 
+/// The number in a frame's name, `stem_00012.png`, as `Pngs` gives them.
+fn frame_number(name: &std::ffi::OsStr, stem: &str) -> Option<usize> {
+    let digits = name
+        .to_str()?
+        .strip_prefix(stem)?
+        .strip_prefix('_')?
+        .strip_suffix(".png")?;
+    let n = digits.parse().ok()?;
+    (format!("{n:05}") == digits).then_some(n)
+}
+
 /// Move the frames in `made` into the folder `target`, over any of the same
-/// name, which go to `aside`. If one will not go, all is put back.
+/// name, which go to `aside`, as do the later frames of a longer film made
+/// there before. If one will not go, all is put back.
 fn move_frames(made: &Path, target: &Path, aside: &Path) -> std::io::Result<()> {
     use std::fs::rename;
     std::fs::create_dir(aside)?;
@@ -2058,7 +2042,38 @@ fn move_frames(made: &Path, target: &Path, aside: &Path) -> std::io::Result<()> 
             return Err(e);
         }
     }
+    // Played as a sequence, an earlier film's last frames would follow this
+    // one's. One that will not go does no worse than it did before.
+    let stem = made.file_name().unwrap_or_default().to_string_lossy();
+    for entry in std::fs::read_dir(target)?.flatten() {
+        let name = entry.file_name();
+        let extra = frame_number(&name, &stem).is_some_and(|n| n > names.len());
+        if extra && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = rename(entry.path(), aside.join(&name));
+        }
+    }
     Ok(())
+}
+
+/// The file or folder a film asked for at `path` is made as: with its
+/// format's extension, in place of another film's, or after a name that
+/// only has a dot in it, as `run.v2` does.
+fn film_path(path: &Path, format: Format) -> PathBuf {
+    let ends_as_film = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| Format::from_extension(e).is_some());
+    let bare = match (ends_as_film, path.extension()) {
+        (true, _) | (_, None) => path.with_extension(""),
+        _ => path.to_path_buf(),
+    };
+    if format == Format::Png {
+        return bare;
+    }
+    let mut name = bare.into_os_string();
+    name.push(".");
+    name.push(format.extension());
+    name.into()
 }
 
 /// Draw every shot and write the film to `path`. When cancelled or failed
@@ -2071,11 +2086,15 @@ pub fn export(job: &Job, path: &Path, progress: &Progress) -> Result<PathBuf> {
             o.format.label()
         );
     }
-    let path = match o.format {
-        // Twice: `a.b.png` has always made the folder `a`.
-        Format::Png => path.with_extension("").with_extension(""),
-        f => path.with_extension(f.extension()),
-    };
+    let asked = path;
+    let path = film_path(asked, o.format);
+    if o.format != Format::Png && path != asked && path.exists() {
+        // Whoever chose the name was asked about another.
+        bail!(
+            "{} is there already; give its whole name to replace it",
+            path.display()
+        );
+    }
     let name = path
         .file_name()
         .ok_or_else(|| anyhow!("{} is not a name for a film", path.display()))?;
@@ -2929,6 +2948,70 @@ mod tests {
             assert_eq!(image::open(folder.join(f)).unwrap().width(), 32);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shorter_film_leaves_none_of_a_longer_ones_frames() {
+        let dir = scratch("shorter");
+        let folder = dir.join("melt-frames");
+        std::fs::create_dir(&folder).unwrap();
+        // The earlier film's fifth and last frames, and what is not its.
+        let earlier = ["melt-frames_00005.png", "melt-frames_123456.png"];
+        let mine = [
+            "melt-frames_5.png",
+            "melt-frames_00005.txt",
+            "other_00005.png",
+        ];
+        for f in earlier.iter().chain(&mine) {
+            std::fs::write(folder.join(f), "earlier").unwrap();
+        }
+        assert!(film(&folder, Format::Png, true).is_err());
+        assert_eq!(names(&folder).len(), 5, "cancelled, it changes nothing");
+        film(&folder, Format::Png, false).unwrap();
+        let left = names(&folder);
+        assert!(
+            earlier.iter().all(|f| !left.iter().any(|l| l == f)),
+            "{left:?}"
+        );
+        assert!(FRAMES
+            .iter()
+            .chain(&mine)
+            .all(|f| left.iter().any(|l| l == f)));
+        assert_eq!(left.len(), 7);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_with_a_dot_in_it_is_kept_whole() {
+        let made = |path: &str, f| film_path(Path::new(path), f).to_string_lossy().into_owned();
+        assert_eq!(made("run.v2", Format::Gif), "run.v2.gif");
+        assert_eq!(made("run.v2.gif", Format::Gif), "run.v2.gif");
+        assert_eq!(made("run.mp4", Format::Gif), "run.gif");
+        assert_eq!(made("run", Format::Mp4), "run.mp4");
+        assert_eq!(made("run.v2.png", Format::Png), "run.v2");
+        assert_eq!(made("run.v2", Format::Png), "run.v2");
+        // Nor is a film written over that was not the one named.
+        let dir = scratch("dotted");
+        std::fs::write(dir.join("run.v2.gif"), "earlier").unwrap();
+        assert!(film(&dir.join("run.v2"), Format::Gif, false).is_err());
+        assert_eq!(std::fs::read(dir.join("run.v2.gif")).unwrap(), b"earlier");
+        film(&dir.join("run.v2.gif"), Format::Gif, false).unwrap();
+        assert_eq!(names(&dir), ["run.v2.gif"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_gif_keeps_its_time() {
+        for fps in [1, 7, 24, 25, 30, 48, 50] {
+            let delays: Vec<u32> = (0..10 * fps).map(|i| gif_delay(i, fps)).collect();
+            assert_eq!(
+                delays.iter().sum::<u32>(),
+                1000,
+                "{fps} fps for ten seconds"
+            );
+            assert!(delays.iter().all(|&d| d >= 2 && d.abs_diff(100 / fps) <= 1));
+        }
+        assert!((0..100).all(|i| gif_delay(i, 60) == 2));
     }
 
     #[test]

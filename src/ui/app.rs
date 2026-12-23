@@ -215,6 +215,51 @@ const LAYER_COLORS: [Option<[f32; 3]>; 6] = [
     Some([0.93, 0.93, 0.93]),
 ];
 
+/// Which shared thing something was worked out from, without keeping it
+/// alive. An address alone will not do: once freed, it is given to the next
+/// thing made, but not while this still refers to it.
+pub(super) struct Same<T>(std::sync::Weak<T>);
+
+impl<T> Same<T> {
+    fn new(of: &Arc<T>) -> Self {
+        Same(Arc::downgrade(of))
+    }
+
+    fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+impl<T> Clone for Same<T> {
+    fn clone(&self) -> Self {
+        Same(self.0.clone())
+    }
+}
+
+impl<T> PartialEq for Same<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl<T> Eq for Same<T> {}
+
+impl<T> std::hash::Hash for Same<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state)
+    }
+}
+
+/// The frames, measure and atoms a plot is of.
+type AnalysisKey = (
+    Same<Vec<crate::protein::Snapshot>>,
+    crate::analysis::Measure,
+    String,
+);
+
+/// The frames, how many atoms are in them, and the words that choose some.
+type ChosenKey = (Same<Vec<crate::protein::Snapshot>>, usize, String);
+
 /// What the plots work out once per structure and frame.
 #[derive(Default)]
 struct PlotCache {
@@ -632,7 +677,7 @@ pub struct Viewer {
     pub(super) labels: Vec<Label>,
     /// How the structure's volume is drawn, and the surface last drawn for it.
     pub(crate) iso: Iso,
-    iso_cache: Option<(Iso, usize, Arc<Scene>)>,
+    iso_cache: Option<(Iso, Same<crate::volume::Volume>, Arc<Scene>)>,
     /// Whether what is opened next is laid over the structure shown rather
     /// than taking its place.
     overlay_next: bool,
@@ -684,18 +729,14 @@ pub struct Viewer {
     analysis_pick: Option<crate::analysis::Measure>,
     analysis_pills: Option<Vec<bool>>,
     pub(super) analysis_custom: Option<String>,
-    analysis: HashMap<(usize, crate::analysis::Measure, String), Arc<crate::analysis::Plot>>,
-    analysis_task: Option<(
-        (usize, crate::analysis::Measure, String),
-        Arc<std::sync::atomic::AtomicBool>,
-        Task<()>,
-    )>,
+    analysis: HashMap<AnalysisKey, Arc<crate::analysis::Plot>>,
+    analysis_task: Option<(AnalysisKey, Arc<std::sync::atomic::AtomicBool>, Task<()>)>,
     analysis_done: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
     analysis_image: RefCell<Option<((usize, bool), Arc<gpui::RenderImage>)>>,
     analysis_bounds: Rc<Shared<Bounds<Pixels>>>,
     /// The atoms the selection takes, found once for each structure and
     /// selection rather than at every repaint.
-    analysis_atoms_found: RefCell<Option<((usize, usize, usize, String), Arc<Vec<usize>>)>>,
+    analysis_atoms_found: RefCell<Option<(ChosenKey, Arc<Vec<usize>>)>>,
     analysis_hover: Option<f32>,
     pae_bounds: Rc<Shared<Bounds<Pixels>>>,
     pae_hover: Option<(usize, usize)>,
@@ -1210,6 +1251,7 @@ impl Viewer {
         self.layers.clear();
         self.history.clear();
         self.undone.clear();
+        self.plot_cache.borrow_mut().key = None;
         self.views.clear();
         self.selected = None;
         self.seq_hover = None;
@@ -1218,6 +1260,21 @@ impl Viewer {
         self.measurements.clear();
         self.site = None;
         self.rebuild(cx);
+    }
+
+    /// Let go of all that is said of atoms by their numbers, which mean other
+    /// atoms once another structure takes this one's place.
+    fn forget_atoms(&mut self) {
+        self.selected = None;
+        self.seq_hover = None;
+        self.hover = None;
+        self.pending.clear();
+        self.measurements.clear();
+        self.labels.clear();
+        self.site = None;
+        self.history.clear();
+        self.undone.clear();
+        self.plot_cache.borrow_mut().key = None;
     }
 
     fn show_comparison(
@@ -1244,12 +1301,12 @@ impl Viewer {
         self.stop_playing();
         self.show_reference = true;
         self.show_prediction = true;
-        self.selected = None;
-        self.seq_hover = None;
-        self.hover = None;
-        self.pending.clear();
-        self.measurements.clear();
-        self.site = None;
+        // What there was to go back to was of the structure shown before.
+        self.deposited = None;
+        self.assembly = None;
+        self.unwrapped_from = None;
+        self.boundary = Boundary::default();
+        self.forget_atoms();
         self.rebuild(cx);
     }
 
@@ -1972,7 +2029,13 @@ impl Viewer {
     /// the structure as deposited. Style and colours stay; what was picked,
     /// measured or looked into goes, as its atoms are numbered anew.
     fn show_assembly(&mut self, k: Option<usize>, cx: &mut Context<Self>) {
-        let Some(base) = self.deposited.clone().or_else(|| self.structure.clone()) else {
+        // Copied from where the file puts the atoms, not where wrapping did.
+        let Some(base) = self
+            .deposited
+            .clone()
+            .or_else(|| self.unwrapped_from.clone())
+            .or_else(|| self.structure.clone())
+        else {
             return;
         };
         if k == self.assembly {
@@ -1998,12 +2061,9 @@ impl Viewer {
             ..Camera::frame(&shown)
         };
         self.structure = Some(shown);
-        self.selected = None;
-        self.seq_hover = None;
-        self.hover = None;
-        self.pending.clear();
-        self.measurements.clear();
-        self.site = None;
+        self.unwrapped_from = None;
+        self.boundary = Boundary::default();
+        self.forget_atoms();
         self.rebuild(cx);
     }
 
@@ -2084,6 +2144,10 @@ impl Viewer {
     fn finish(&mut self, result: anyhow::Result<Structure>, cx: &mut Context<Self>) {
         self.busy = None;
         self.progress = None;
+        if result.is_ok() {
+            // Said while this was on its way.
+            self.error = None;
+        }
         match result {
             // A trajectory with as many atoms as the structure shown moves
             // that structure's atoms, rather than standing in for it.
@@ -2096,6 +2160,8 @@ impl Viewer {
                         .is_some_and(|shown| shown.atoms.len() == s.atoms.len()) =>
             {
                 self.opening = None;
+                self.overlay_next = false;
+                self.overlay_chains = [None, None];
                 let frames: Vec<crate::protein::Snapshot> = if s.frames.is_empty() {
                     vec![crate::protein::Snapshot {
                         step: None,
@@ -2106,11 +2172,12 @@ impl Viewer {
                     s.frames.to_vec()
                 };
                 let n = frames.len();
-                if let Some(moved) = self
+                if let Some(mut moved) = self
                     .structure
                     .as_ref()
                     .and_then(|shown| shown.with_frames(frames))
                 {
+                    moved.notes.extend(s.notes);
                     self.note(format!(
                         "{} frames from {} superimposed onto {}",
                         thousands(n),
@@ -2118,6 +2185,10 @@ impl Viewer {
                         moved.id
                     ));
                     self.stop_playing();
+                    // As opened is now with these frames, placed as read.
+                    self.unwrapped_from = None;
+                    self.boundary = Boundary::default();
+                    self.plot_cache.borrow_mut().key = None;
                     self.structure = Some(Arc::new(moved));
                     self.rebuild(cx);
                 }
@@ -2128,6 +2199,8 @@ impl Viewer {
                     && self.structure.as_ref().is_some_and(|s| !s.atoms.is_empty()) =>
             {
                 self.opening = None;
+                self.overlay_next = false;
+                self.overlay_chains = [None, None];
                 if let (Some(shown), Some(volume)) = (self.structure.as_mut(), s.volume) {
                     let [a, b, c] = volume.dims;
                     let said = format!("map {} · {a} × {b} × {c} laid over {}", s.id, shown.id);
@@ -2313,7 +2386,19 @@ impl Viewer {
                 let was = (self.camera, self.coloring, self.repr);
                 let colors = self.pair_colors;
                 let drawn = (self.show_reference, self.show_prediction);
+                // The structure under it keeps its atoms' numbers, so what is
+                // said of them holds; the one laid over may be another.
+                let labels = std::mem::take(&mut self.labels);
+                let mut steps = std::mem::take(&mut self.history);
+                if !again {
+                    for step in &mut steps {
+                        step.measurements.retain(|m| m.which == 0);
+                    }
+                }
                 self.show_comparison(reference, mobile, fit.rmsd, fit.matched, cx);
+                self.labels = labels;
+                steps.append(&mut self.history);
+                self.history = steps;
                 self.origin = origin;
                 self.alignment = Some(fit);
                 if again {
@@ -2461,8 +2546,19 @@ impl Viewer {
 
     // -- actions ----------------------------------------------------------
 
+    /// Whether something is on its way, which what was asked for would have
+    /// to wait for: said, rather than letting it pass.
+    fn refuse_while_busy(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(busy) = &self.busy else { return false };
+        self.error = Some(
+            format!("{busy} is still going. Open this once it is done, or in a new tab.").into(),
+        );
+        cx.notify();
+        true
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.refuse_while_busy(cx) {
             return;
         }
         self.error = None;
@@ -2628,6 +2724,7 @@ impl Viewer {
             }) => {
                 self.busy = None;
                 self.progress = None;
+                self.error = None;
                 self.note(format!("RMSD {rmsd:.2} A over {matched} Ca"));
                 self.show_comparison(reference, prediction, rmsd, matched, cx);
             }
@@ -2636,7 +2733,7 @@ impl Viewer {
     }
 
     fn retrieve(&mut self, what: Retrieval, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.refuse_while_busy(cx) {
             return;
         }
         self.error = None;
@@ -2663,7 +2760,7 @@ impl Viewer {
 
     /// Read a structure or trajectory from disk.
     pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.refuse_while_busy(cx) {
             return;
         }
         if path.extension().is_some_and(|e| e == session::EXTENSION) {
@@ -2700,7 +2797,7 @@ impl Viewer {
 
     /// Open one of the structures built into the app.
     fn open_sample(&mut self, i: usize, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.refuse_while_busy(cx) {
             return;
         }
         let Some(sample) = SAMPLES.get(i) else {
@@ -3018,6 +3115,7 @@ impl Viewer {
             }
             .to_string(),
         };
+        let atoms = base.atoms.len();
         self.unwrapped_from = (now != Boundary::default()).then_some(base);
         self.boundary = now;
         if now.replicate != was.replicate {
@@ -3025,11 +3123,20 @@ impl Viewer {
                 perspective: self.camera.perspective,
                 ..Camera::frame(&next)
             };
+            // The first copy's atoms are numbered as the one cell's are; the
+            // others come and go.
+            self.labels.retain(|l| (l.atom as usize) < atoms);
+            self.history.clear();
+            self.undone.clear();
         }
         self.structure = Some(next);
         self.selected = None;
+        self.seq_hover = None;
         self.hover = None;
+        self.pending.clear();
         self.measurements.clear();
+        self.site = None;
+        self.plot_cache.borrow_mut().key = None;
         self.rebuild(cx);
         // The frames have changed, so what was worked out from them has.
         if let (true, Some(m)) = (self.analysis_open, self.analysis_pick) {
@@ -3046,9 +3153,9 @@ impl Viewer {
         if !self.iso.shown {
             return None;
         }
-        let key = Arc::as_ptr(&volume) as usize;
+        let of = Same::new(&volume);
         if let Some((iso, k, scene)) = &self.iso_cache {
-            if *iso == self.iso && *k == key {
+            if *iso == self.iso && *k == of {
                 return Some(scene.clone());
             }
         }
@@ -3092,7 +3199,7 @@ impl Viewer {
             }
         }
         let scene = Arc::new(scene);
-        self.iso_cache = Some((self.iso, key, scene.clone()));
+        self.iso_cache = Some((self.iso, of, scene.clone()));
         Some(scene)
     }
 
@@ -3155,20 +3262,14 @@ impl Viewer {
 
     fn analysis_atoms(&self, s: &Structure) -> Arc<Vec<usize>> {
         let selection = self.analysis_selection(s);
-        // The structure and its frames, by where they live, and the words.
-        let key = (
-            s as *const Structure as usize,
-            Arc::as_ptr(&s.frames) as usize,
-            s.atoms.len(),
-            selection,
-        );
+        let key = (Same::new(&s.frames), s.atoms.len(), selection);
         if let Some((k, atoms)) = self.analysis_atoms_found.borrow().as_ref() {
             if *k == key {
                 return atoms.clone();
             }
         }
         let atoms: Arc<Vec<usize>> = Arc::new(
-            Selection::parse(&key.3)
+            Selection::parse(&key.2)
                 .map(|sel| {
                     sel.atoms(s)
                         .iter()
@@ -3183,16 +3284,8 @@ impl Viewer {
         atoms
     }
 
-    fn analysis_key(
-        &self,
-        s: &Structure,
-        m: crate::analysis::Measure,
-    ) -> (usize, crate::analysis::Measure, String) {
-        (
-            Arc::as_ptr(&s.frames) as usize,
-            m,
-            self.analysis_selection(s),
-        )
+    fn analysis_key(&self, s: &Structure, m: crate::analysis::Measure) -> AnalysisKey {
+        (Same::new(&s.frames), m, self.analysis_selection(s))
     }
 
     /// Show measure `m`, working it out in the background unless it has
@@ -3258,6 +3351,10 @@ impl Viewer {
                         this.analysis_done = None;
                     }
                     if let Some(plot) = plot {
+                        // Those of frames no longer held are never asked for,
+                        // and neither is a picture of one.
+                        this.analysis.retain(|(frames, _, _), _| !frames.gone());
+                        *this.analysis_image.borrow_mut() = None;
                         this.analysis.insert(key, Arc::new(plot));
                     }
                     cx.notify();
@@ -3712,8 +3809,7 @@ impl Viewer {
     pub(crate) fn iso_drawn(&self) -> Option<Arc<Scene>> {
         let volume = self.structure.as_ref()?.volume.as_ref()?;
         let (iso, key, scene) = self.iso_cache.as_ref()?;
-        (self.iso.shown && *iso == self.iso && *key == Arc::as_ptr(volume) as usize)
-            .then(|| scene.clone())
+        (self.iso.shown && *iso == self.iso && *key == Same::new(volume)).then(|| scene.clone())
     }
 
     /// The volume's surface: shown or not, solid or a mesh, and its level.
@@ -4281,7 +4377,7 @@ impl Viewer {
             let Ok(Ok(Some(path))) = chosen.await else {
                 return;
             };
-            let written = std::fs::write(&path, contents).map(|()| path);
+            let written = crate::settings::write_whole(&path, contents.as_bytes()).map(|()| path);
             let _ = this.update(cx, |this, cx| {
                 match written {
                     Ok(path) => {
@@ -4303,12 +4399,23 @@ impl Viewer {
             return;
         };
         let stem = s.id.to_lowercase();
-        let (text, ext) = if cif {
-            (write::mmcif(&s, |_| true), "cif")
+        if cif {
+            self.save_text(format!("{stem}.cif"), write::mmcif(&s, |_| true), cx);
         } else {
-            (write::pdb(&s, |_| true), "pdb")
-        };
-        self.save_text(format!("{stem}.{ext}"), text, cx);
+            self.save_pdb(stem, write::pdb(&s, |_| true), cx);
+        }
+    }
+
+    /// Ask where to write a PDB file, or say why there is none to write.
+    fn save_pdb(&mut self, stem: String, text: anyhow::Result<String>, cx: &mut Context<Self>) {
+        match text {
+            Ok(text) => self.save_text(format!("{stem}.pdb"), text, cx),
+            Err(e) => {
+                self.open = None;
+                self.error = Some(format!("{e:#}").into());
+                cx.notify();
+            }
+        }
     }
 
     /// Write out the session: what is open and how it is shown.
@@ -4333,6 +4440,10 @@ impl Viewer {
             .filter(|t| t.which == 0)
             .map(|t| s.residues[s.atoms[t.picked.atom].residue as usize].chain as usize);
         let site = self.site.clone();
+        let session = match self.session_leaves() {
+            Some(left) => format!("Session, without {left}…"),
+            None => "Session…".into(),
+        };
         let whole = |id: &'static str, label: &'static str, cif: bool| {
             item(id, label.into(), false)
                 .debug_selector(move || id.into())
@@ -4356,7 +4467,7 @@ impl Viewer {
                             let text = write::pdb(&s, |i| {
                                 s.residues[s.atoms[i].residue as usize].chain as usize == c
                             });
-                            this.save_text(format!("{stem}.pdb"), text, cx);
+                            this.save_pdb(stem.clone(), text, cx);
                         })),
                 )
             })
@@ -4372,13 +4483,13 @@ impl Viewer {
                                 let r = s.atoms[i].residue as usize;
                                 r == site.ligand || site.residues.contains(&r)
                             });
-                            this.save_text(format!("{stem}.pdb"), text, cx);
+                            this.save_pdb(stem.clone(), text, cx);
                         })),
                 )
             })
             .child(divide())
             .child(
-                item("save-session", "Session…".into(), false)
+                item("save-session", session, false)
                     .debug_selector(|| "save-session".into())
                     .on_click(cx.listener(|this, _, _, cx| this.save_session(cx))),
             )
@@ -7345,14 +7456,31 @@ impl Viewer {
     /// working panel, which is where you look while a job is going.
     fn status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let _ = cx;
-        div().px(px(20.)).when_some(self.error.clone(), |d, err| {
-            d.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme::danger())
-                    .child(err),
-            )
-        })
+        // What reading the file left out is said for as long as it is shown.
+        let notes = self
+            .structure
+            .as_ref()
+            .filter(|s| !s.notes.is_empty())
+            .map(|s| SharedString::from(s.notes.join(" ")));
+        div()
+            .px(px(20.))
+            .when_some(self.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::danger())
+                        .child(err),
+                )
+            })
+            .when_some(notes, |d, notes| {
+                d.child(
+                    div()
+                        .debug_selector(|| "file-notes".into())
+                        .text_size(px(11.))
+                        .text_color(theme::muted())
+                        .child(notes),
+                )
+            })
     }
 
     /// A determinate bar where the job knows how far along it is, and a
@@ -8249,7 +8377,8 @@ impl Viewer {
             let res = &structure.residues[r];
             Some(format!(
                 "{} {} · φ {phi:.0}° ψ {psi:.0}°",
-                res.name, res.seq
+                res.name,
+                res.number()
             ))
         });
         let ink = theme::ink();
@@ -8382,9 +8511,9 @@ impl Viewer {
             Some(format!(
                 "{}{} on {}{} · {:.1} Å",
                 b.name,
-                b.seq,
+                b.number(),
                 a.name,
-                a.seq,
+                a.number(),
                 pae.at(i, j)
             ))
         });
@@ -10222,7 +10351,7 @@ impl Viewer {
                             )
                             .child(div().flex().children(block.iter().map(|&ri| {
                                 let r = &structure.residues[ri];
-                                let tip: SharedString = format!("{} {}", r.name, r.seq).into();
+                                let tip: SharedString = format!("{} {}", r.name, r.number()).into();
                                 let on =
                                     selected == Some(ri) || Self::in_seq_run(structure, run, ri);
                                 let near = pointed == Some(ri);
@@ -10354,7 +10483,7 @@ impl Viewer {
         let more = all.len().saturating_sub(shown);
         let said = |s: &Structure, r: usize| {
             let r = &s.residues[r];
-            format!("{} {}", r.name, r.seq)
+            format!("{} {}", r.name, r.number())
         };
         let number = |s: &Structure, r: Option<usize>| {
             div()
@@ -10362,7 +10491,7 @@ impl Viewer {
                 .font_family(theme::MONO)
                 .text_size(px(8.))
                 .text_color(theme::faint())
-                .child(r.map(|r| s.residues[r].seq.to_string()).unwrap_or_default())
+                .child(r.map(|r| s.residues[r].number()).unwrap_or_default())
         };
         let lists = all.into_iter().take(shown).map(|((ca, cb), columns)| {
             let blocks: Vec<_> = columns
@@ -11853,9 +11982,9 @@ impl Viewer {
                                 .text_size(px(11.5))
                                 .text_color(theme::ink())
                                 .child(if chain.is_empty() {
-                                    format!("{} {}", r.name, r.seq)
+                                    format!("{} {}", r.name, r.number())
                                 } else {
-                                    format!("{} {} · chain {chain}", r.name, r.seq)
+                                    format!("{} {} · chain {chain}", r.name, r.number())
                                 }),
                         )
                         .when(copies.len() > 1, |d| {
@@ -11971,8 +12100,8 @@ impl Viewer {
             .map(|c| c.id.trim())
             .filter(|c| !c.is_empty() && s.chains.len() > 1);
         match chain {
-            Some(c) => format!("{} {}:{c}", res.name, res.seq),
-            None => format!("{} {}", res.name, res.seq),
+            Some(c) => format!("{} {}:{c}", res.name, res.number()),
+            None => format!("{} {}", res.name, res.number()),
         }
     }
 
@@ -13642,6 +13771,370 @@ mod ui_tests {
         assert!(other
             .update(cx, |this, cx| this.open_session(&newer, cx))
             .is_err());
+    }
+
+    fn sample(name: &str) -> Structure {
+        let s = SAMPLES.iter().find(|s| s.file.starts_with(name)).unwrap();
+        formats::load_bytes(s.file, s.bytes.to_vec()).unwrap()
+    }
+
+    /// Haemoglobin with an assembly made of its chain B alone.
+    fn haemoglobin() -> Structure {
+        let mut s = sample("4hhb");
+        s.assemblies = vec![crate::assembly::Assembly {
+            id: "1".into(),
+            name: String::new(),
+            parts: vec![crate::assembly::Part {
+                chains: vec!["B".into()],
+                labels: vec![],
+                ops: vec![crate::assembly::IDENTITY],
+            }],
+        }];
+        s
+    }
+
+    fn showing(s: Structure, cx: &mut TestAppContext) -> (Entity<Viewer>, &mut VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| Viewer::new(Mode::View, window, cx));
+        view.update(cx, |this, cx| this.show(s, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn command(view: &Entity<Viewer>, cx: &mut VisualTestContext, line: &str) {
+        view.update(cx, |this, cx| this.run_command(line, cx))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        cx.run_until_parked();
+    }
+
+    /// Save the session and open it in another tab.
+    fn reopened<'a>(
+        view: &Entity<Viewer>,
+        cx: &'a mut VisualTestContext,
+    ) -> (Entity<Viewer>, &'a mut VisualTestContext) {
+        let json = view.update(cx, |this, _| this.session_json()).unwrap();
+        let (other, cx) = cx.add_window_view(|window, cx| Viewer::new(Mode::View, window, cx));
+        other
+            .update(cx, |this, cx| this.open_session(&json, cx))
+            .unwrap();
+        cx.run_until_parked();
+        (other, cx)
+    }
+
+    #[gpui::test]
+    fn a_simulations_session_keeps_its_types_cell_and_properties(cx: &mut TestAppContext) {
+        let mut melt = sample("lj-melt");
+        melt.set_frame(3);
+        // A box a CIF could not lay out, and a property of its own.
+        let mut cell = melt.cell.unwrap();
+        cell.origin = [-1.5, 0.25, 2.0];
+        cell.vectors[0] = [0.1, 16.0, 0.0];
+        cell.vectors[1] = [-16.0, 0.1, 0.0];
+        melt.cell = Some(cell);
+        melt.props.push(crate::protein::Property {
+            name: "c_pe".into(),
+            values: (0..melt.atoms.len()).map(|i| i as f32 * 0.1).collect(),
+            frames: Arc::default(),
+        });
+        melt.prop_color = Some(crate::protein::PropertyColor {
+            index: melt.props.len() - 1,
+            range: Some((-1.0, 2.0)),
+        });
+        let (view, cx) = showing(melt.clone(), cx);
+        command(&view, cx, "label index 7");
+        assert_eq!(
+            view.update(cx, |this, _| this.session_leaves()).as_deref(),
+            Some("the other frames")
+        );
+        let labels = view.update(cx, |this, _| this.labels.len());
+        let (other, cx) = reopened(&view, cx);
+        other.update(cx, |this, _| {
+            let s = this.structure.as_ref().unwrap();
+            assert_eq!(s.kinds, melt.kinds);
+            assert_eq!(s.cell, melt.cell);
+            assert_eq!(s.format, melt.format);
+            assert_eq!(s.source, Source::File);
+            for (a, b) in s.atoms.iter().zip(&melt.atoms) {
+                assert_eq!((a.pos, a.kind), (b.pos, b.kind));
+            }
+            assert_eq!(s.props.len(), melt.props.len());
+            for (a, b) in s.props.iter().zip(&melt.props) {
+                assert_eq!((&a.name, &a.values), (&b.name, &b.values));
+            }
+            assert_eq!(s.prop_color, melt.prop_color);
+            assert_eq!(s.unknown_radius, melt.unknown_radius);
+            assert_eq!(this.labels.len(), labels);
+            assert!(s.notes[0].contains("frame 4 of 41"), "{:?}", s.notes);
+        });
+    }
+
+    #[gpui::test]
+    fn a_molecules_session_keeps_its_bonds_and_names(cx: &mut TestAppContext) {
+        let s = sample("caffeine");
+        let (view, cx) = showing(s.clone(), cx);
+        let (other, cx) = reopened(&view, cx);
+        other.update(cx, |this, _| {
+            let t = this.structure.as_ref().unwrap();
+            assert_eq!(t.bonds, s.bonds);
+            assert_eq!(t.bonds_inferred, s.bonds_inferred);
+            assert_eq!(t.chains[0].id, s.chains[0].id);
+            assert_eq!(t.residues[0].name, s.residues[0].name);
+            assert!(t.notes.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_proteins_session_keeps_its_helices_and_sheets(cx: &mut TestAppContext) {
+        use crate::protein::Ss;
+        let mut s = sample("1ubq");
+        // One the file gives and the backbone alone would not.
+        s.residues[40].ss = match s.residues[40].ss {
+            Ss::Helix => Ss::Sheet,
+            _ => Ss::Helix,
+        };
+        let was: Vec<Ss> = s.residues.iter().map(|r| r.ss).collect();
+        let (view, cx) = showing(s, cx);
+        let (other, cx) = reopened(&view, cx);
+        other.update(cx, |this, _| {
+            let s = this.structure.as_ref().unwrap();
+            assert!(s.residues.iter().map(|r| r.ss).eq(was));
+        });
+    }
+
+    #[gpui::test]
+    fn a_predicted_models_session_keeps_its_confidence(cx: &mut TestAppContext) {
+        let text = write::mmcif(&sample("1ubq"), |_| true);
+        let mut s = formats::parse(
+            &text,
+            formats::Format::Cif,
+            "P0CG48".into(),
+            Source::AlphaFold,
+        )
+        .unwrap();
+        assert!(s.has_confidence);
+        s.pae = Some(Arc::new(crate::protein::Pae {
+            n: 2,
+            values: vec![0.5, 12.0, 11.0, 0.25],
+            max: 31.75,
+        }));
+        let mean = s.mean_confidence();
+        let (view, cx) = showing(s, cx);
+        let (other, cx) = reopened(&view, cx);
+        other.update(cx, |this, _| {
+            let s = this.structure.as_ref().unwrap();
+            assert_eq!(s.source, Source::AlphaFold);
+            assert!(s.has_confidence);
+            assert_eq!(s.mean_confidence(), mean);
+            let pae = s.pae.as_ref().unwrap();
+            assert_eq!((pae.n, pae.max), (2, 31.75));
+            assert_eq!(pae.values, [0.5, 12.0, 11.0, 0.25]);
+        });
+    }
+
+    #[gpui::test]
+    fn labels_and_undo_do_not_reach_into_another_structure(cx: &mut TestAppContext) {
+        let (view, cx) = showing(haemoglobin(), cx);
+        let later = |view: &Entity<Viewer>, cx: &mut VisualTestContext| {
+            view.update(cx, |this, _| {
+                this.last_change = std::time::Instant::now() - UNDO_PAUSE * 2
+            })
+        };
+        command(&view, cx, "label resi 87 and chain A");
+        later(&view, cx);
+        view.update(cx, |this, cx| {
+            assert_eq!(this.labels.len(), 1);
+            this.measurements.push(Measurement {
+                kind: measure::Kind::Distance,
+                which: 0,
+                atoms: vec![0, 100],
+            });
+            this.rebuild(cx);
+        });
+        later(&view, cx);
+        view.update(cx, |this, cx| this.show_assembly(Some(0), cx));
+        view.update(cx, |this, cx| {
+            assert!(this.labels.is_empty());
+            this.undo(false, cx);
+            assert!(this.measurements.is_empty(), "measured between other atoms");
+            assert_eq!(this.structure.as_ref().unwrap().chains.len(), 1);
+        });
+        // An overlay leaves the structure under it as it was, labels and all.
+        view.update(cx, |this, cx| this.show_assembly(None, cx));
+        command(&view, cx, "label resi 87 and chain A");
+        view.update(cx, |this, cx| this.overlay_with(sample("4hhb"), cx));
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            assert!(this.compare.is_some());
+            assert_eq!(this.labels.len(), 1);
+        });
+        // Another comparison altogether does not.
+        view.update(cx, |this, cx| {
+            this.show_comparison(sample("1ubq"), sample("1ubq"), 0.0, 76, cx);
+            assert!(this.labels.is_empty());
+            assert_eq!(this.history.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn labels_on_copies_go_with_the_copies(cx: &mut TestAppContext) {
+        let (view, cx) = showing(sample("lj-melt"), cx);
+        command(&view, cx, "replicate 2 1 1");
+        command(&view, cx, "label index 7");
+        command(&view, cx, "label index 507");
+        assert_eq!(view.update(cx, |this, _| this.labels.len()), 2);
+        command(&view, cx, "original");
+        let left = view.update(cx, |this, _| {
+            this.labels.iter().map(|l| l.atom).collect::<Vec<_>>()
+        });
+        assert_eq!(left, [6]);
+    }
+
+    #[gpui::test]
+    fn a_site_on_a_copy_closes_with_it(cx: &mut TestAppContext) {
+        let (view, cx) = showing(sample("4hhb"), cx);
+        command(&view, cx, "replicate 2 1 1");
+        view.update(cx, |this, cx| {
+            let last = *this
+                .structure
+                .as_ref()
+                .unwrap()
+                .copies("HEM")
+                .last()
+                .unwrap();
+            this.show_site(last, cx);
+        });
+        cx.run_until_parked();
+        command(&view, cx, "original");
+        assert!(view.update(cx, |this, _| this.site.is_none()));
+    }
+
+    #[gpui::test]
+    fn plots_are_of_the_frames_shown(cx: &mut TestAppContext) {
+        use crate::analysis::{measure, Measure, Plot};
+        let (view, cx) = showing(sample("lj-melt"), cx);
+        // Each makes new frames where others were just let go of.
+        let ops = [
+            "wrap",
+            "whole",
+            "unwrap",
+            "wrap",
+            "replicate 2 1 1",
+            "unwrap",
+            "original",
+            "wrap",
+            "whole",
+            "unwrap",
+        ];
+        for op in ops.iter().cycle().take(30) {
+            if view
+                .update(cx, |this, cx| this.run_command(op, cx))
+                .is_err()
+            {
+                continue;
+            }
+            view.update(cx, |this, cx| this.start_measure(Measure::Rg, cx));
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            view.update(cx, |this, _| {
+                let s = this.structure.clone().unwrap();
+                let shown = this.analysis.get(&this.analysis_key(&s, Measure::Rg));
+                let atoms = this.analysis_atoms(&s);
+                assert_eq!(atoms.len(), s.atoms.len(), "{op}");
+                let now = measure(
+                    &s,
+                    Measure::Rg,
+                    &atoms,
+                    &Default::default(),
+                    &Default::default(),
+                );
+                let (Some(Plot::Time(a)), Some(Plot::Time(b))) = (shown.map(|p| &**p), &now) else {
+                    panic!("no plot after {op}")
+                };
+                assert_eq!(a, b, "{op}");
+                // And no more are kept than there are frames held.
+                assert!(this.analysis.len() <= 3);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_trajectory_over_a_wrapped_structure_outlasts_the_wrapping(cx: &mut TestAppContext) {
+        let whole = sample("lj-melt");
+        let mut one = whole.clone();
+        one.frames = Arc::default();
+        one.frame = 0;
+        let (view, cx) = showing(one, cx);
+        command(&view, cx, "wrap");
+        let run = || {
+            let mut t = Structure::beads("run.dcd", whole.atoms.len(), whole.frames.to_vec());
+            t.notes = vec!["cut short".into()];
+            t
+        };
+        // Asked for as an overlay, it is one already.
+        view.update(cx, |this, cx| {
+            this.overlay_next = true;
+            this.finish(Ok(run()), cx)
+        });
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            assert!(!this.overlay_next);
+            assert_eq!(this.structure.as_ref().unwrap().notes, ["cut short"]);
+        });
+        assert!(cx.debug_bounds("file-notes").is_some(), "nothing says so");
+        command(&view, cx, "wrap");
+        command(&view, cx, "wrap");
+        let frames = view.update(cx, |this, _| this.structure.as_ref().unwrap().frame_count());
+        assert_eq!(frames, 41);
+    }
+
+    #[gpui::test]
+    fn a_comparison_has_nothing_older_to_go_back_to(cx: &mut TestAppContext) {
+        let (view, cx) = showing(haemoglobin(), cx);
+        view.update(cx, |this, cx| this.show_assembly(Some(0), cx));
+        view.update(cx, |this, cx| {
+            this.show_comparison(sample("1ubq"), sample("1ubq"), 0.0, 76, cx);
+            this.show_assembly(None, cx);
+            assert_eq!(
+                this.structure.as_ref().unwrap().atoms.len(),
+                sample("1ubq").atoms.len()
+            );
+        });
+        // An assembly is of the atoms as deposited, not as wrapped.
+        view.update(cx, |this, cx| this.show(haemoglobin(), cx));
+        let first = view.update(cx, |this, _| this.structure.as_ref().unwrap().atoms[0].pos);
+        command(&view, cx, "wrap");
+        view.update(cx, |this, cx| {
+            this.show_assembly(Some(0), cx);
+            this.show_assembly(None, cx);
+            assert_eq!(this.structure.as_ref().unwrap().atoms[0].pos, first);
+            assert!(this.unwrapped_from.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_busy_tab_says_it_is_busy(cx: &mut TestAppContext) {
+        let (view, cx) = showing(sample("1ubq"), cx);
+        view.update(cx, |this, cx| {
+            this.busy = Some("Fetching 4HHB from the PDB".into());
+            this.open_path("other.pdb".into(), cx);
+            assert!(this.error.as_ref().unwrap().contains("Fetching 4HHB"));
+            assert!(this.run_command("overlay 1UBQ", cx).is_err());
+            assert!(!this.overlay_next);
+            // Gone once what it waited for is here.
+            this.finish(Ok(sample("4hhb")), cx);
+            assert!(this.error.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_colour_field_ignores_what_is_no_colour(cx: &mut TestAppContext) {
+        let (view, cx) = showing(sample("1ubq"), cx);
+        view.update(cx, |this, cx| {
+            this.editing = Some(Field::Hex(Pick::Chain(0)));
+            this.editor
+                .update(cx, |e, cx| e.set_text("cafés".to_string(), cx));
+            this.commit_edit(cx);
+            assert_eq!(this.structure.as_ref().unwrap().chains[0].color, None);
+        });
     }
 
     #[gpui::test]

@@ -11,7 +11,6 @@
 //! builds one; a build from source has no target, and is told about a new
 //! release without being overwritten by it.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -95,7 +94,8 @@ fn save_prefs(v: &Value) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(p, serde_json::to_string_pretty(v).unwrap_or_default());
+    let text = serde_json::to_string_pretty(v).unwrap_or_default();
+    let _ = crate::settings::write_whole(&p, text.as_bytes());
 }
 
 /// Whether to look for a new release on launch. On unless turned off.
@@ -172,7 +172,8 @@ pub struct Release {
 }
 
 fn agent_get(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
-    ureq::get(url)
+    crate::fetch::agent()
+        .get(url)
         .header("user-agent", &format!("profold/{VERSION}"))
         .header("accept", "application/vnd.github+json")
         .call()
@@ -183,10 +184,9 @@ pub fn latest() -> Result<Release> {
     // Overridable, to try an update against a release served locally.
     let url = std::env::var("PROFOLD_RELEASES_URL")
         .unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
-    let text = agent_get(&url)?
-        .body_mut()
-        .read_to_string()
+    let text = crate::fetch::read_body(agent_get(&url)?, MAX_ARCHIVE, |_| {})
         .context("reading the release")?;
+    let text = String::from_utf8_lossy(&text);
     parse_release(&text, TARGET)
 }
 
@@ -231,28 +231,11 @@ fn parse_release(text: &str, target: Option<&str>) -> Result<Release> {
 }
 
 fn download(url: &str, mut progress: impl FnMut(Option<f32>)) -> Result<Vec<u8>> {
-    let mut resp = agent_get(url)?;
-    let total: Option<u64> = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
-    let mut reader = resp.body_mut().with_config().limit(MAX_ARCHIVE).reader();
-    let mut out = Vec::with_capacity(total.unwrap_or(1 << 20) as usize);
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        progress(
-            total
-                .filter(|t| *t > 0)
-                .map(|t| out.len() as f32 / t as f32),
-        );
-    }
-    Ok(out)
+    let resp = agent_get(url)?;
+    let total = crate::fetch::content_length(&resp).filter(|t| *t > 0);
+    crate::fetch::read_body(resp, MAX_ARCHIVE, |read| {
+        progress(total.map(|t| read as f32 / t as f32))
+    })
 }
 
 /// The first word of a `sha256sum` line is the digest.
@@ -329,9 +312,15 @@ pub fn layout() -> Option<&'static Layout> {
         .as_ref()
 }
 
+const STAGING: &str = ".profold-update";
+
+/// Where this process unpacks an update: a folder no other one uses, as
+/// two may be updating at once.
 fn staging(layout: &Layout) -> PathBuf {
     // Beside what it replaces, so the swap is a rename on one file system.
-    layout.path().with_file_name(".profold-update")
+    layout
+        .path()
+        .with_file_name(format!("{STAGING}-{}", std::process::id()))
 }
 
 fn aside(layout: &Layout) -> PathBuf {
@@ -391,8 +380,27 @@ fn swap(current: &Path, new: &Path, old: &Path) -> Result<()> {
 /// Clear what an earlier update left behind.
 pub fn tidy() {
     if let Some(layout) = layout() {
-        remove(&staging(layout)).ok();
+        clear_staging(layout, Duration::from_secs(3600));
         remove(&aside(layout)).ok();
+    }
+}
+
+/// Remove the folders updates were unpacked in, other than those younger
+/// than `age`: another profold may be unpacking there now, which takes it
+/// seconds.
+fn clear_staging(layout: &Layout, age: Duration) {
+    let Some(dir) = layout.path().parent() else {
+        return;
+    };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(STAGING);
+        let old = || {
+            let changed = entry.metadata().ok()?.modified().ok()?;
+            Some(changed.elapsed().ok()? >= age)
+        };
+        if ours && old() == Some(true) {
+            remove(&entry.path()).ok();
+        }
     }
 }
 
@@ -560,6 +568,23 @@ mod tests {
         // An archive without the app in it changes nothing.
         assert!(install(&layout, &archive_of("other", b"x")).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A profold starting while another updates leaves its unpacking alone.
+    #[test]
+    fn only_old_leavings_are_cleared() {
+        let dir = std::env::temp_dir().join(format!("profold-tidy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let layout = Layout::Binary(dir.join("profold"));
+        let stage = dir.join(format!("{STAGING}-another"));
+        std::fs::create_dir_all(&stage).unwrap();
+        assert_ne!(staging(&layout), stage);
+        std::fs::write(dir.join("mine"), "x").unwrap();
+        clear_staging(&layout, Duration::from_secs(3600));
+        assert!(stage.exists());
+        clear_staging(&layout, Duration::ZERO);
+        assert!(!stage.exists() && dir.join("mine").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

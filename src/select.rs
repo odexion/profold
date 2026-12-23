@@ -45,7 +45,7 @@ enum Expr {
     Within(f32, Box<Expr>),
     Byres(Box<Expr>),
     /// A value per atom against a number.
-    Compare(String, Op, f32),
+    Compare(String, Op, f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,7 +71,7 @@ impl Op {
         })
     }
 
-    fn holds(self, a: f32, b: f32) -> bool {
+    fn holds<T: PartialOrd>(self, a: T, b: T) -> bool {
         match self {
             Op::Less => a < b,
             Op::LessEq => a <= b,
@@ -240,7 +240,7 @@ impl Parser<'_> {
             {
                 let name = self.next().unwrap_or_default().to_string();
                 let op = Op::parse(self.next().unwrap_or_default()).expect("checked above");
-                match self.next().map(str::parse::<f32>) {
+                match self.next().map(str::parse::<f64>) {
                     Some(Ok(v)) => Ok(Expr::Compare(name, op, v)),
                     _ => bail!("{name} is compared with a number, as in \"{name} < 3\""),
                 }
@@ -317,14 +317,26 @@ fn eval(e: &Expr, s: &Structure) -> Vec<bool> {
     match e {
         Expr::All => vec![true; n],
         Expr::None => vec![false; n],
-        Expr::Chain(ids) => each(&|i| {
-            let id = s
-                .chains
-                .get(res(i).chain as usize)
-                .map(|c| c.id.as_str())
-                .unwrap_or("");
-            any(ids, id)
-        }),
+        Expr::Chain(ids) => {
+            // Big structures have a chain a beside their chain A, so a name
+            // is taken as written, and in either case only where no chain
+            // has it.
+            let named = |x: &String, exact: bool| -> Vec<bool> {
+                s.chains
+                    .iter()
+                    .map(|c| c.id == *x || (!exact && c.id.eq_ignore_ascii_case(x)))
+                    .collect()
+            };
+            let mut taken = vec![false; s.chains.len()];
+            for x in ids {
+                let mut these = named(x, true);
+                if !these.contains(&true) {
+                    these = named(x, false);
+                }
+                taken.iter_mut().zip(these).for_each(|(t, y)| *t |= y);
+            }
+            each(&|i| taken.get(res(i).chain as usize).copied().unwrap_or(false))
+        }
         Expr::Resn(names) => each(&|i| any(names, &res(i).name)),
         Expr::Name(names) => each(&|i| any(names, s.atoms[i].name())),
         Expr::Type(ts) => each(&|i| {
@@ -351,7 +363,9 @@ fn eval(e: &Expr, s: &Structure) -> Vec<bool> {
         Expr::Sidechain => each(&|i| {
             let r = res(i);
             // As PyMOL's: everything past the backbone, alpha carbon not included.
-            r.ca.is_some() && ![r.n, r.ca, r.c, r.o].contains(&Some(i as u32))
+            r.ca.is_some()
+                && ![r.n, r.ca, r.c, r.o].contains(&Some(i as u32))
+                && !on_backbone(s.atoms[i].name())
         }),
         Expr::Hydrogen => each(&|i| s.atoms[i].element == Element::H),
         Expr::Ss(ss) => each(&|i| res(i).ca.is_some() && res(i).ss == *ss),
@@ -378,7 +392,12 @@ fn eval(e: &Expr, s: &Structure) -> Vec<bool> {
         }
         Expr::Within(d, a) => within(s, &eval(a, s), *d),
         Expr::Compare(name, op, v) => {
+            let single = *v as f32;
             let value: Box<dyn Fn(usize) -> f32> = match name.to_ascii_lowercase().as_str() {
+                "resi" | "resid" | "i." => {
+                    return each(&|i| op.holds(f64::from(res(i).seq), *v));
+                }
+                "index" | "id" => return each(&|i| op.holds((i + 1) as f64, *v)),
                 "x" => Box::new(|i| s.atoms[i].pos[0]),
                 "y" => Box::new(|i| s.atoms[i].pos[1]),
                 "z" => Box::new(|i| s.atoms[i].pos[2]),
@@ -391,9 +410,47 @@ fn eval(e: &Expr, s: &Structure) -> Vec<bool> {
                     None => return vec![false; n],
                 },
             };
-            each(&|i| op.holds(value(i), *v))
+            each(&|i| op.holds(value(i), single))
         }
     }
+}
+
+/// Whether an amino acid's atom of this name hangs from the backbone: its
+/// hydrogens on N and the alpha carbon, in the PDB's names and the common
+/// force fields', and the second oxygen a chain ends in.
+fn on_backbone(name: &str) -> bool {
+    matches!(
+        name,
+        "H" | "HN"
+            | "H1"
+            | "H2"
+            | "H3"
+            | "1H"
+            | "2H"
+            | "3H"
+            | "HT1"
+            | "HT2"
+            | "HT3"
+            | "D"
+            | "D1"
+            | "D2"
+            | "D3"
+            | "HA"
+            | "HA1"
+            | "HA2"
+            | "HA3"
+            | "1HA"
+            | "2HA"
+            | "DA"
+            | "DA2"
+            | "DA3"
+            | "OXT"
+            | "HXT"
+            | "DXT"
+            | "OT1"
+            | "OT2"
+            | "OT"
+    )
 }
 
 /// Atoms within `d` ångström of any atom marked, those included, found
@@ -455,6 +512,50 @@ mod tests {
     }
 
     #[test]
+    fn numbers_compare_and_chains_keep_their_case() {
+        let s = sample("1ubq.pdb.gz");
+        assert_eq!(count(&s, "resi > 10"), count(&s, "resi 11-9999"));
+        assert_eq!(count(&s, "resid <= 3"), count(&s, "resi 1-3"));
+        assert_eq!(count(&s, "index < 5"), 4);
+        assert_eq!(count(&s, "id >= 5"), s.atoms.len() - 4);
+        // Chain A beside chain a, as big structures have.
+        let line = |chain: char, x: f32| {
+            format!("ATOM      1  CA  GLY {chain}   1    {x:>8.3}   0.000   0.000  1.00  0.00           C\n")
+        };
+        let load = |t: String| crate::formats::load_bytes("t.pdb", t.into_bytes()).unwrap();
+        let s = load(line('A', 0.0) + &line('a', 10.0));
+        assert_eq!((count(&s, "chain a"), count(&s, "chain A")), (1, 1));
+        assert_eq!(count(&s, "chain a+A"), 2);
+        // With only one, its name in either case will do.
+        assert_eq!(count(&load(line('A', 0.0)), "chain a"), 1);
+    }
+
+    #[test]
+    fn a_side_chain_has_none_of_the_backbones_hydrogens() {
+        let atoms = [
+            ("N", "N"),
+            ("H", "H"),
+            ("CA", "C"),
+            ("HA", "H"),
+            ("C", "C"),
+            ("O", "O"),
+            ("OXT", "O"),
+            ("CB", "C"),
+            ("HB1", "H"),
+        ];
+        let text: String = atoms
+            .iter()
+            .enumerate()
+            .map(|(i, (name, e))| {
+                format!("ATOM  {:>5}  {name:<3} ALA A   1    {:>8.3}   0.000   0.000  1.00  0.00          {e:>2}\n", i + 1, i as f32)
+            })
+            .collect();
+        let s = crate::formats::load_bytes("t.pdb", text.into_bytes()).unwrap();
+        assert_eq!(count(&s, "sidechain"), 2);
+        assert_eq!(count(&s, "sidechain and name CB+HB1"), 2);
+    }
+
+    #[test]
     fn comparisons_read_properties_positions_and_b_factors() {
         let dump = "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n3\nITEM: BOX BOUNDS pp pp pp\n0 4\n0 4\n0 4\n\
                     ITEM: ATOMS id type x y z c_pe\n1 1 0 0 0 -4.0\n2 1 1 1 1 -2.5\n3 2 2 2 3 -1.0\n";
@@ -497,10 +598,12 @@ mod tests {
             count(&s, "protein") + count(&s, "ligand") + count(&s, "water"),
             n
         );
+        // The oxygen each of its four chains ends in is neither.
         assert_eq!(
-            count(&s, "backbone") + count(&s, "sidechain"),
+            count(&s, "backbone") + count(&s, "sidechain") + count(&s, "name OXT"),
             count(&s, "protein")
         );
+        assert_eq!(count(&s, "name OXT"), 4);
         assert_eq!(count(&s, "resi 1-10 and chain A and name CA"), 10);
         assert_eq!(
             count(&s, "chain A resi 1-10 name CA"),

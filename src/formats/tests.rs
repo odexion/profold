@@ -533,6 +533,7 @@ fn a_large_assembly_builds_at_once() {
         name: String::new(),
         parts: vec![Part {
             chains,
+            labels: vec![],
             ops: vec![IDENTITY, moved],
         }],
     };
@@ -766,4 +767,371 @@ Cu 2.0 2.1 0.0 0.0 0.0 0.0 0.25 F
     assert_eq!(s.props[s.prop("fixed").unwrap()].values, vec![1.0, 0.0]);
     s.set_frame(1);
     assert_eq!(s.props[q].values, vec![-0.25, 0.25]);
+}
+
+// -- what the readers and writers once got wrong --------------------------
+
+fn sample(name: &str) -> Structure {
+    let s = crate::samples::SAMPLES
+        .iter()
+        .find(|s| s.file.starts_with(name))
+        .unwrap();
+    load_bytes(s.file, s.bytes.to_vec()).unwrap()
+}
+
+/// A PDB atom line; `name` with its spaces, `number` with its insertion code.
+fn pdb_line(name: &str, alt: char, res: &str, number: &str, x: f32, element: &str) -> String {
+    let (number, ins) = match number.char_indices().last() {
+        Some((i, c)) if i > 0 && number.len() < 4 && c.is_ascii_alphabetic() => (&number[..i], c),
+        _ => (number, ' '),
+    };
+    format!(
+        "ATOM      1 {name:<4}{alt}{res:<3} A{number:>4}{ins}   {x:>8.3}{:>8.3}{:>8.3}  1.00 10.00          {element:>2}\n",
+        0.0, 0.0
+    )
+}
+
+fn numbers(s: &Structure) -> Vec<String> {
+    s.residues.iter().map(|r| r.number()).collect()
+}
+
+#[test]
+fn an_sd_record_may_leave_its_title_blank() {
+    let body = "     RDKit          3D\n\n  2  1  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 C   0  0\n    1.4000    0.0000    0.0000 O   0  0\n  1  2  1  0\nM  END\n$$$$\n";
+    let s = read(&format!("\n{body}"), Format::Sdf);
+    assert_eq!((s.atoms.len(), s.bonds.len()), (2, 1));
+    // After another record too, where it is a second pose of the molecule.
+    let s = read(&format!("x\n{body}\n{body}"), Format::Sdf);
+    assert_eq!((s.atoms.len(), s.frame_count()), (2, 2));
+}
+
+#[test]
+fn one_conformer_is_kept_whatever_its_letter() {
+    let mut pdb = pdb_line(" CA ", ' ', "GLY", "1", 0.0, "C");
+    for (alt, x) in [('B', 3.8), ('C', 4.0)] {
+        pdb += &pdb_line(" CA ", alt, "SER", "2", x, "C");
+    }
+    for (alt, x) in [('1', 7.6), ('2', 7.8)] {
+        pdb += &pdb_line(" CA ", alt, "ALA", "3", x, "C");
+    }
+    let s = read(&pdb, Format::Pdb);
+    let x: Vec<f32> = s.atoms.iter().map(|a| a.pos[0]).collect();
+    assert_eq!(x, [0.0, 3.8, 7.6]);
+
+    let cif = "data_x\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n\
+        ATOM 1 C CA . GLY A 1 0 0 0\nATOM 2 C CA B SER A 2 3.8 0 0\nATOM 3 C CA C SER A 2 4.0 1 0\n";
+    let s = read(cif, Format::Cif);
+    assert_eq!(s.atoms.len(), 2);
+    assert_eq!(s.atoms[1].pos[0], 3.8);
+}
+
+#[test]
+fn residue_numbers_go_out_as_they_came_in() {
+    let kept = ["-2", "-1", "52", "52A", "52B", "9999"];
+    let mut pdb: String = kept
+        .iter()
+        .enumerate()
+        .map(|(i, n)| pdb_line(" CA ", ' ', "SER", n, i as f32 * 3.8, "C"))
+        .collect();
+    // Hybrid-36, past what four digits hold.
+    for (i, n) in ["A000", "A001", "a000"].iter().enumerate() {
+        pdb += &pdb_line(" O  ", ' ', "HOH", n, 50.0 + i as f32 * 5.0, "O");
+    }
+    let s = read(&pdb, Format::Pdb);
+    let want = [
+        "-2", "-1", "52", "52A", "52B", "9999", "10000", "10001", "1223056",
+    ];
+    assert_eq!(numbers(&s), want);
+    let back = read(&write::pdb(&s, |_| true).unwrap(), Format::Pdb);
+    assert_eq!(numbers(&back), want);
+    let back = read(&write::mmcif(&s, |_| true), Format::Cif);
+    assert_eq!(numbers(&back), want);
+}
+
+#[test]
+fn a_pdb_that_would_read_back_wrong_is_refused() {
+    let s = read("2\n\nC 12345.678 0 1\nC 1 2 3\n", Format::Xyz);
+    let e = write::pdb(&s, |_| true).unwrap_err().to_string();
+    assert!(e.contains("mmCIF"), "{e}");
+    // Nine figures below nought, seven above: what eight columns hold.
+    let s = read("2\n\nC 9999.999 -999.999 1\nC 1 2 3\n", Format::Xyz);
+    let back = read(&write::pdb(&s, |_| true).unwrap(), Format::Pdb);
+    assert_eq!(back.atoms[0].pos, s.atoms[0].pos);
+    let mut s = read(&pdb_line(" CA ", ' ', "GLY", "1", 0.0, "C"), Format::Pdb);
+    s.residues[0].seq = -1000;
+    assert!(write::pdb(&s, |_| true).is_err());
+}
+
+#[test]
+fn mmcif_keeps_the_cell_and_a_nameless_chain() {
+    let s = sample("4hhb");
+    let back = read(&write::mmcif(&s, |_| true), Format::Cif);
+    let (a, b) = (s.cell.unwrap().vectors, back.cell.unwrap().vectors);
+    assert!((0..3).all(|k| close(a[k], b[k])), "{a:?} {b:?}");
+    let s = sample("caffeine");
+    let back = read(&write::mmcif(&s, |_| true), Format::Cif);
+    assert_eq!(back.chains[0].id, s.chains[0].id);
+    assert_eq!(back.residues[0].name, s.residues[0].name);
+}
+
+const NPT: &str =
+    "sys\n1.0\n5 0 0\n0 5 0\n0 0 5\nH\n2\nDirect configuration=     1\n0 0 0\n0.5 0.5 0.5\n\
+    sys\n1.0\n6 0 0\n0 6 0\n0 0 6\nH\n2\nDirect configuration=     2\n0 0 0\n0.4 0.4 0.4\n";
+
+#[test]
+fn an_xdatcar_whose_cell_changes_has_one_per_frame() {
+    // Whatever its title, one that could be an element's symbol too.
+    for text in [NPT.to_string(), NPT.replace("sys", "H")] {
+        let mut s = read(&text, Format::Poscar);
+        assert_eq!(s.frame_count(), 2);
+        assert!(close(s.frames[0].pos[1], [2.5; 3]));
+        assert!(close(s.frames[1].pos[1], [2.4; 3]), "{:?}", s.frames[1].pos);
+        s.set_frame(1);
+        assert_eq!(s.cell.unwrap().lengths(), [6.0; 3]);
+    }
+}
+
+#[test]
+fn a_contcars_velocities_are_no_frame_and_three_scales_are_one_each() {
+    let text = "sys\n1.0\n5 0 0\n0 5 0\n0 0 5\nH\n2\nDirect\n0 0 0\n0.5 0.5 0.5\nCartesian\n0.01 0.02 0.03\n0.04 0.05 0.06\n";
+    let s = read(text, Format::Poscar);
+    assert_eq!((s.atoms.len(), s.frame_count()), (2, 1));
+    let text = "sys\n2.0 3.0 4.0\n1 0 0\n0 1 0\n0 0 1\nH\n1\nDirect\n0.5 0.5 0.5\n";
+    let s = read(text, Format::Poscar);
+    assert_eq!(s.cell.unwrap().lengths(), [2.0, 3.0, 4.0]);
+    assert!(close(s.atoms[0].pos, [1.0, 1.5, 2.0]));
+}
+
+/// 4HHB's way of listing an assembly: the polymer and its ligand, one chain
+/// to the authors, in rows of their own.
+#[test]
+fn an_assembly_copies_each_atom_once() {
+    let site = "data_x\n_cell.length_a 30\n_cell.length_b 40\n_cell.length_c 50\n_cell.angle_alpha 90\n_cell.angle_beta 90\n_cell.angle_gamma 90\n#\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\nATOM 1 C CA . GLY A 1 0 0 0 A 1\nHETATM 2 O O . HOH B . 9 0 0 A 101\n#\n";
+    let rest = |gen: &str| {
+        format!("{site}loop_\n_pdbx_struct_assembly.id\n_pdbx_struct_assembly.details\n1 x\n#\nloop_\n_pdbx_struct_assembly_gen.assembly_id\n_pdbx_struct_assembly_gen.oper_expression\n_pdbx_struct_assembly_gen.asym_id_list\n{gen}#\nloop_\n_pdbx_struct_oper_list.id\n_pdbx_struct_oper_list.matrix[1][1]\n_pdbx_struct_oper_list.matrix[1][2]\n_pdbx_struct_oper_list.matrix[1][3]\n_pdbx_struct_oper_list.vector[1]\n_pdbx_struct_oper_list.matrix[2][1]\n_pdbx_struct_oper_list.matrix[2][2]\n_pdbx_struct_oper_list.matrix[2][3]\n_pdbx_struct_oper_list.vector[2]\n_pdbx_struct_oper_list.matrix[3][1]\n_pdbx_struct_oper_list.matrix[3][2]\n_pdbx_struct_oper_list.matrix[3][3]\n_pdbx_struct_oper_list.vector[3]\n1 1 0 0 0 0 1 0 0 0 0 1 0\n2 1 0 0 20 0 1 0 0 0 0 1 0\n#\n")
+    };
+    let built = |gen: &str| {
+        let s = read(&rest(gen), Format::Cif);
+        let b = crate::assembly::build(&s, &s.assemblies[0]);
+        let mut x: Vec<f32> = b.atoms.iter().map(|a| a.pos[0]).collect();
+        x.sort_by(f32::total_cmp);
+        x
+    };
+    assert_eq!(built("1 1 A\n1 1 B\n"), [0.0, 9.0]);
+    assert_eq!(built("1 1,2 A\n1 1,2 B\n"), [0.0, 9.0, 20.0, 29.0]);
+    // Each with operations of its own.
+    assert_eq!(built("1 1,2 A\n1 1 B\n"), [0.0, 9.0, 20.0]);
+    let s = read(&rest("1 1 A\n"), Format::Cif);
+    assert_eq!(s.cell.unwrap().lengths(), [30.0, 40.0, 50.0]);
+    // Written out and read again, it builds the same.
+    let s = read(&rest("1 1,2 A\n1 1 B\n"), Format::Cif);
+    let back = read(&write::mmcif(&s, |_| true), Format::Cif);
+    let again = crate::assembly::build(&back, &back.assemblies[0]);
+    assert_eq!(again.atoms.len(), 3);
+}
+
+#[test]
+fn a_rainbow_runs_on_through_an_assemblys_copies() {
+    let s = sample("1ubq");
+    let mut moved = crate::assembly::IDENTITY;
+    moved[0][3] = 50.0;
+    let a = crate::assembly::Assembly {
+        id: "1".into(),
+        name: String::new(),
+        parts: vec![crate::assembly::Part {
+            chains: vec!["A".into()],
+            labels: vec![],
+            ops: vec![crate::assembly::IDENTITY, moved],
+        }],
+    };
+    // Coloured before it is built, which is when places are worked out.
+    s.along(0);
+    let built = crate::assembly::build(&s, &a);
+    let second = s.residues.len();
+    assert!(
+        (built.along(second) - 0.5).abs() < 0.01,
+        "{}",
+        built.along(second)
+    );
+    assert!((built.mass_kda() / s.mass_kda() - 2.0).abs() < 0.01);
+}
+
+#[test]
+fn lammps_atom_styles_have_their_own_columns() {
+    let read_as = |style: &str, row: &str| {
+        let text = format!("LAMMPS data\n\n1 atoms\n1 atom types\n\n0 10 xlo xhi\n0 10 ylo yhi\n0 10 zlo zhi\n\nMasses\n\n1 12.011\n\nAtoms # {style}\n\n{row}\n");
+        read(&text, Format::LammpsData).atoms[0].pos
+    };
+    for (style, row) in [
+        ("atomic", "1 1 1 2 3 0 0 0"),
+        ("charge", "1 1 0.5 1 2 3 0 0 0"),
+        ("charge/kk", "1 1 0.5 1 2 3 0 0 0"),
+        ("dipole", "1 1 0.5 1 2 3 0.1 0.2 0.3 0 0 0"),
+        ("dipole", "1 1 0.5 1 2 3 0.1 0.2 0.3"),
+        ("full", "1 1 1 0.5 1 2 3 0 0 0"),
+        ("sphere", "1 1 0.5 1.5 1 2 3 0 0 0"),
+        ("ellipsoid", "1 1 1 1.5 1 2 3 0 0 0"),
+        ("bpm/sphere", "1 1 1 0.5 1.5 1 2 3 0 0 0"),
+        ("rheo/thermal", "1 1 0 1.5 0.5 1 2 3 0 0 0"),
+        ("electron", "1 1 0.5 1 1.5 1 2 3 0 0 0"),
+    ] {
+        assert_eq!(read_as(style, row), [1.0, 2.0, 3.0], "{style}: {row}");
+    }
+}
+
+#[test]
+fn a_lammps_box_may_be_set_any_way_round() {
+    let text = "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n1\nITEM: BOX BOUNDS abc origin pp pp pp\n10 0 0 1\n2 9 0 2\n1 1 8 3\nITEM: ATOMS id type x y z\n1 1 3 3 3\n";
+    let c = read(text, Format::LammpsDump).cell.unwrap();
+    assert_eq!(c.origin, [1.0, 2.0, 3.0]);
+    assert_eq!(
+        c.vectors,
+        [[10.0, 0.0, 0.0], [2.0, 9.0, 0.0], [1.0, 1.0, 8.0]]
+    );
+}
+
+#[test]
+fn mol2_molecules_of_one_size_are_frames_only_if_they_are_the_same() {
+    let m = |a: &str, b: &str| {
+        format!("@<TRIPOS>MOLECULE\nm\n2 1\nSMALL\nNO_CHARGES\n@<TRIPOS>ATOM\n1 X1 0 0 0 {a}\n2 X2 1.4 0 0 {b}\n@<TRIPOS>BOND\n1 1 2 1\n")
+    };
+    let s = read(&(m("C.3", "O.3") + &m("N.3", "S.3")), Format::Mol2);
+    assert_eq!(s.frame_count(), 1);
+    assert_eq!(s.notes.len(), 1);
+    let s = read(&(m("C.3", "O.3") + &m("C.3", "O.3")), Format::Mol2);
+    assert_eq!(s.frame_count(), 2);
+}
+
+#[test]
+fn cube_values_with_no_e_and_orbitals_on_two_lines() {
+    let cube = |atoms: &str, orbitals: &str, values: &str| {
+        let text = format!("t\nc\n {atoms} 0 0 0\n 2 1 0 0\n 2 0 1 0\n 2 0 0 1\n 1 1.0 0 0 0\n{orbitals}{values}\n");
+        read(&text, Format::Cube).volume.unwrap().data.to_vec()
+    };
+    // Fortran drops the E when the exponent has three figures.
+    let v = cube("1", "", "1e-1 2e-1 3e-1 4e-1 5e-1 6e-1\n7e-1 0.12345-100");
+    assert_eq!(v[..2], [0.1, 0.2]);
+    assert_eq!((v.len(), v[7]), (8, 0.0));
+    let values: String = (100..124).map(|i| format!("{i} ")).collect();
+    let one = cube("-1", " 3 1 2 3\n", &values);
+    let two = cube("-1", " 3 1 2\n 3\n", &values);
+    assert_eq!(one[..3], [100.0, 103.0, 106.0]);
+    assert_eq!(one, two);
+}
+
+#[test]
+fn elements_are_told_by_the_column_where_the_file_leaves_them_out() {
+    let text = "HETATM    1 FE   HEM A   1       0.000   0.000   0.000  1.00  0.00\n\
+                HETATM    2 CL1  LIG A   2       9.000   0.000   0.000  1.00  0.00\n\
+                HETATM    3 BR   LIG A   2      19.000   0.000   0.000  1.00  0.00\n\
+                HETATM    4 SE   MSE A   3      29.000   0.000   0.000  1.00  0.00\n\
+                HETATM    5 ZN    ZN A   4      39.000   0.000   0.000  1.00  0.00\n\
+                ATOM      6  CA  ALA A   5      49.000   0.000   0.000  1.00  0.00\n\
+                HETATM    7  CA  LIG A   6      59.000   0.000   0.000  1.00  0.00\n\
+                HETATM    8 CA    CA A   7      69.000   0.000   0.000  1.00  0.00\n";
+    let s = read(text, Format::Pdb);
+    let e: Vec<&str> = s.atoms.iter().map(|a| a.element.symbol()).collect();
+    assert_eq!(e, ["Fe", "Cl", "Br", "Se", "Zn", "C", "C", "Ca"]);
+}
+
+#[test]
+fn a_bare_flag_in_extended_xyz_costs_nothing() {
+    let text = "1\nflag Lattice=\"5 0 0 0 5 0 0 0 5\" Properties=species:S:1:pos:R:3\nH 0 0 0\n";
+    assert_eq!(read(text, Format::Xyz).cell.unwrap().lengths(), [5.0; 3]);
+}
+
+#[test]
+fn a_crystal_says_what_it_leaves_out() {
+    let alloy = "data_a\n_cell_length_a 4\n_cell_length_b 4\n_cell_length_c 4\n_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\nloop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_occupancy\nFe1 Fe 0 0 0 0.5\nNi1 Ni 0 0 0 0.5\n";
+    let s = read(alloy, Format::Cif);
+    assert_eq!(s.notes.len(), 1, "{:?}", s.notes);
+    let named = alloy.replace(
+        "loop_\n_atom_site_label",
+        "_symmetry_space_group_name_H-M 'F m -3 m'\nloop_\n_atom_site_label",
+    );
+    let s = read(&named, Format::Cif);
+    assert!(
+        s.notes.iter().any(|n| n.contains("F m -3 m")),
+        "{:?}",
+        s.notes
+    );
+    assert!(sample("rocksalt").notes.is_empty());
+}
+
+#[test]
+fn an_atom_nowhere_is_refused_and_ends_a_trajectory() {
+    for bad in ["inf", "nan", "1e38"] {
+        let text = format!("3\n\nC 0 0 0\nC {bad} 0 0\nC 1 1 1\n");
+        let e = load_bytes("a.xyz", text.clone().into_bytes());
+        assert!(e.is_err(), "{bad}");
+        let after = format!(
+            "3\n\nC 0 0 0\nC 1 0 0\nC 1 1 1\n{0}{0}",
+            "3\n\nC 0 0 0\nC 2 0 0\nC 1 1 1\n"
+        );
+        let s = load_bytes("a.xyz", (after + &text).into_bytes()).unwrap();
+        assert_eq!((s.frame_count(), s.notes.len()), (3, 1));
+    }
+}
+
+#[test]
+fn a_trajectory_whose_atoms_change_says_where_it_stopped() {
+    let text = "1\n\nC 0 0 0\n1\n\nC 1 0 0\n2\n\nC 0 0 0\nC 1 0 0\n";
+    let s = read(text, Format::Xyz);
+    assert_eq!(s.frame_count(), 2);
+    assert_eq!(s.notes.len(), 1);
+    let frame = |t: usize, n: usize| {
+        let rows: String = (1..=n).map(|i| format!("{i} 1 {i} 0 0\n")).collect();
+        format!("ITEM: TIMESTEP\n{t}\nITEM: NUMBER OF ATOMS\n{n}\nITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\nITEM: ATOMS id type x y z\n{rows}")
+    };
+    let s = read(
+        &(frame(0, 2) + &frame(1, 2) + &frame(2, 3)),
+        Format::LammpsDump,
+    );
+    assert_eq!(s.frame_count(), 2);
+    assert_eq!(s.notes.len(), 1);
+}
+
+/// A count far past what the file holds is an error, or what is there.
+#[test]
+fn counts_are_not_taken_at_their_word() {
+    let files = [
+        ("a.xyz", "1\n\nC 0 0 0\n99999999999999\n\nC 0 0 0\n"),
+        ("a.gro", "x\n 99999999999\n"),
+        ("a.dump", "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n99999999999999\nITEM: BOX BOUNDS pp pp pp\n0 1\n0 1\n0 1\nITEM: ATOMS id type x y z\n1 1 0 0 0\n"),
+        ("a.cube", "t\nc\n 1 0 0 0\n 99999 1 0 0\n 99999 0 1 0\n 99999 0 0 1\n 1 1.0 0 0 0\n1 2 3\n"),
+        ("a.cube", "t\nc\n 1 0 0 0\n 9999999999 1 0 0\n 9999999999 0 1 0\n 9999999999 0 0 1\n 1 1.0 0 0 0\n1 2 3\n"),
+        ("POSCAR", "s\n1\n5 0 0\n0 5 0\n0 0 5\nH\n99999999999999\nDirect\n0 0 0\n"),
+        ("POSCAR", "s\n1\n5 0 0\n0 5 0\n0 0 5\nH H\n9223372036854775807 9223372036854775807\nDirect\n0 0 0\n"),
+        ("a.dx", "object 1 class gridpositions counts 99999999 99999999 99999999\norigin 0 0 0\ndelta 1 0 0\ndelta 0 1 0\ndelta 0 0 1\n1 2 3\n"),
+        ("a.xsf", "CRYSTAL\nPRIMVEC\n5 0 0\n0 5 0\n0 0 5\nPRIMCOORD\n99999999999999 1\n1 0 0 0\n"),
+    ];
+    for (name, text) in files {
+        if let Ok(s) = load_bytes(name, text.as_bytes().to_vec()) {
+            assert!(s.atoms.len() < 10, "{name}");
+        }
+    }
+}
+
+#[test]
+fn nucleic_acids_weigh_what_they_do() {
+    let strand = |phosphate: bool| -> f32 {
+        let mut text = String::new();
+        for i in 0..10 {
+            for (name, e) in [(" P  ", "P"), (" C4'", "C"), (" N1 ", "N")] {
+                if i > 0 || e != "P" || phosphate {
+                    text += &pdb_line(name, ' ', " DA", &(i + 1).to_string(), i as f32 * 6.0, e);
+                }
+            }
+        }
+        read(&text, Format::Pdb).mass_kda()
+    };
+    // Ten of C10H12N5O5P, 313.21 Da, and a water: 3150.1 Da; without the
+    // phosphate the chain would begin with, HPO3 less.
+    assert!((strand(true) - 3.150).abs() < 0.002, "{}", strand(true));
+    assert!((strand(false) - 3.070).abs() < 0.002, "{}", strand(false));
+    // Ubiquitin is 8.565 kDa, and haemoglobin with its haems 64.5.
+    let light = sample("1ubq").mass_kda();
+    assert!((light - 8.565).abs() < 0.01, "{light}");
+    let heavy = sample("4hhb").mass_kda();
+    assert!((heavy - 64.4).abs() < 0.3, "{heavy}");
 }

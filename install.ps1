@@ -115,14 +115,24 @@ function Get-File([string]$Url, [string]$Path, [switch]$Quiet) {
 }
 
 function Add-ToPath([string]$Dir) {
-    $current = [Environment]::GetEnvironmentVariable("Path", "User")
+    # As it is written, so entries such as %USERPROFILE%\bin stay as they are.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")
+    $current = if ($key) {
+        $key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $key.Close()
+    }
     $parts = if ($current) { $current.Split(";") | Where-Object { $_ } } else { @() }
-    if ($parts -contains $Dir) { return }
+    if (@($parts | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) }) -contains $Dir) { return }
     if ($env:PROFOLD_NO_MODIFY_PATH) {
         Warn "$Dir is not on your PATH; add it to run ``profold`` from a terminal"
         return
     }
-    [Environment]::SetEnvironmentVariable("Path", (@($parts) + $Dir) -join ";", "User")
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    $key.SetValue("Path", ((@($parts) + $Dir) -join ";"), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $key.Close()
+    # Setting a variable the usual way, here one that is not there, tells
+    # the running programs that the environment has changed.
+    [Environment]::SetEnvironmentVariable("PROFOLD_INSTALL_NOTICE", $null, "User")
     $env:Path = "$env:Path;$Dir"
     Ok "added $Dir to your PATH (open a new terminal to use ``profold``)"
 }

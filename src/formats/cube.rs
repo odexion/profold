@@ -15,6 +15,19 @@ fn floats(line: Option<&str>) -> Result<Vec<f32>> {
         .collect())
 }
 
+/// A value, in Fortran's hand or C's: an exponent of three figures leaves no
+/// room for its letter, so 0.12345-100 is 0.12345e-100.
+fn value(word: &str) -> Option<f32> {
+    if let Ok(x) = word.parse() {
+        return Some(x);
+    }
+    let word = word.replace(['d', 'D'], "e");
+    word.parse().ok().or_else(|| {
+        let sign = word.rfind(['+', '-']).filter(|&i| i > 0)?;
+        format!("{}e{}", &word[..sign], &word[sign..]).parse().ok()
+    })
+}
+
 pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
     let mut lines = text.lines();
     let title = lines.next().unwrap_or("").trim().to_string();
@@ -73,24 +86,50 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
     // atoms, and that each point holds a value per orbital: the first is
     // drawn.
     let per_point = if head[0] < 0.0 {
-        let ids = floats(lines.next())?;
-        ids.first().map_or(1, |n| (*n as usize).max(1))
+        // How many, then their numbers, over as many lines as that takes.
+        let mut ids = floats(lines.next())?;
+        let n = ids.first().map_or(1, |n| (*n as usize).max(1));
+        while ids.len() <= n {
+            let more = floats(lines.next())?;
+            if more.is_empty() {
+                bail!("the orbital numbers end early");
+            }
+            ids.extend(more);
+        }
+        n
     } else {
         1
     };
-    let total = counts.iter().product::<usize>();
-    let mut values = Vec::with_capacity(total);
+    // A grid the file is too short to fill is not made room for.
+    let total = counts
+        .iter()
+        .try_fold(1usize, |n, &c| n.checked_mul(c))
+        .unwrap_or(usize::MAX);
+    let wanted = total.saturating_mul(per_point);
+    let mut values = Vec::with_capacity(super::room(wanted, text.len()));
+    let mut unread = false;
     'read: for line in lines {
         for x in line.split_whitespace() {
-            let Ok(x) = x.parse::<f32>() else { continue };
-            values.push(x);
-            if values.len() >= total * per_point {
+            if values.len() >= wanted {
                 break 'read;
             }
+            // One left out would move all those after it.
+            let Some(x) = value(x) else {
+                unread = true;
+                break 'read;
+            };
+            values.push(x);
         }
     }
     let mut s = b.finish(id, title, source);
-    if total > 0 && values.len() >= total * per_point {
+    if unread {
+        s.notes
+            .push("The grid was left out: it holds something that is not a number.".into());
+    } else if total > 0 && values.len() < wanted {
+        s.notes
+            .push("The grid was left out: the file ends before its last value.".into());
+    }
+    if total > 0 && !unread && values.len() >= wanted {
         // Points run with z fastest, so the cube's last axis is the grid's first.
         let data = values.into_iter().step_by(per_point).collect::<Vec<f32>>();
         let origin = [head[1] * unit, head[2] * unit, head[3] * unit];

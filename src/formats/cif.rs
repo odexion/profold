@@ -4,7 +4,7 @@
 
 use anyhow::{bail, Result};
 
-use super::{cell_from_parameters, number};
+use super::{cell_from_parameters, number, Conformers};
 use crate::protein::{Builder, Element, Record, Snapshot, Source, Structure};
 
 pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
@@ -148,6 +148,7 @@ fn parse_mmcif(text: &str, id: String, source: Source) -> Result<Structure> {
         let mut first_model: Option<String> = None;
         let mut current_model: Option<String> = None;
         let mut frame: Vec<[f32; 3]> = Vec::new();
+        let mut conformers = Conformers::default();
         for row in lines.by_ref() {
             let t = row.trim();
             if t.is_empty() || t == "#" || t.starts_with('_') || t == "loop_" {
@@ -159,9 +160,11 @@ fn parse_mmcif(text: &str, id: String, source: Source) -> Result<Structure> {
             }
             let get = |i: Option<usize>| i.and_then(|i| f.get(i).copied()).unwrap_or("");
 
-            let res_name = f[i_comp];
-            let alt = get(i_alt);
-            if !(alt.is_empty() || alt == "." || alt == "?" || alt == "A") {
+            // "." is a value that does not apply, and "?" one not known.
+            let given = |v| if matches!(v, "." | "?") { "" } else { v };
+            let res_name = given(f[i_comp]);
+            let ins = given(get(i_ins));
+            if !conformers.takes(f[i_asym], f[i_seq], ins, given(get(i_alt))) {
                 continue;
             }
             let (Ok(x), Ok(y), Ok(z)) = (
@@ -202,20 +205,17 @@ fn parse_mmcif(text: &str, id: String, source: Source) -> Result<Structure> {
                     Element::from_symbol(sym)
                 }
             };
-            let ins = match get(i_ins) {
-                "?" | "." => "",
-                v => v,
-            };
             if let Some(label) = i_label_asym.and_then(|i| f.get(i)) {
                 if !label_to_auth.contains_key(*label) {
-                    label_to_auth.insert(label.to_string(), f[i_asym].to_string());
+                    label_to_auth.insert(label.to_string(), given(f[i_asym]).to_string());
                 }
             }
             b.push(Record {
-                chain: f[i_asym],
+                chain: given(f[i_asym]),
                 res_name,
                 res_seq: f[i_seq].parse::<i32>().unwrap_or(0),
                 ins,
+                label: given(get(i_label_asym)),
                 name: atom_name,
                 element,
                 pos: [x, y, z],
@@ -237,7 +237,37 @@ fn parse_mmcif(text: &str, id: String, source: Source) -> Result<Structure> {
         bail!("no atoms found in mmCIF file");
     }
     b.assemblies = mmcif_assemblies(text, &label_to_auth);
+    b.cell = mmcif_cell(text);
     Ok(b.finish(id, title, source))
+}
+
+/// The crystal's cell, from the six `_cell` items.
+fn mmcif_cell(text: &str) -> Option<crate::protein::Cell> {
+    const ITEMS: [&str; 6] = [
+        "length_a",
+        "length_b",
+        "length_c",
+        "angle_alpha",
+        "angle_beta",
+        "angle_gamma",
+    ];
+    let mut found = [None; 6];
+    for rest in text.lines().filter_map(|l| l.strip_prefix("_cell.")) {
+        let mut words = rest.split_whitespace();
+        let (Some(item), Some(value)) = (words.next(), words.next()) else {
+            continue;
+        };
+        if let Some(i) = ITEMS.iter().position(|n| *n == item) {
+            found[i] = number(value);
+            if found.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    let [a, b, c, alpha, beta, gamma] = found;
+    let (a, b, c) = (a?, b?, c?);
+    // 1 x 1 x 1 is the placeholder NMR and EM entries carry.
+    (a > 1.0 && b > 1.0 && c > 1.0).then_some(cell_from_parameters(a, b, c, alpha?, beta?, gamma?))
 }
 
 /// The assemblies an mmCIF file describes, from its `pdbx_struct_assembly`,
@@ -333,7 +363,11 @@ fn mmcif_assemblies(
             ))
         })
         .collect();
-    let mut out: Vec<Assembly> = Vec::new();
+    // An author's chain is several of mmCIF's own, the polymer and each
+    // ligand, which a file may list on rows apart. What is moved by the same
+    // operation is one copy, whatever rows it is on.
+    type Moved = Vec<(crate::assembly::Op, Vec<String>)>;
+    let mut found: Vec<(String, Moved)> = Vec::new();
     for r in rows("_pdbx_struct_assembly_gen.") {
         let (Some(id), Some(expr), Some(asyms)) = (
             r.get("assembly_id"),
@@ -342,31 +376,68 @@ fn mmcif_assemblies(
         ) else {
             continue;
         };
-        let mut chains: Vec<String> = Vec::new();
-        for label in asyms.split(',').map(str::trim) {
-            if let Some(auth) = label_to_auth.get(label) {
-                if !chains.contains(auth) {
-                    chains.push(auth.clone());
+        let labels: Vec<&str> = asyms
+            .split(',')
+            .map(str::trim)
+            .filter(|l| label_to_auth.contains_key(*l))
+            .collect();
+        let moves = expand(expr, &ops);
+        if labels.is_empty() || moves.is_empty() {
+            continue;
+        }
+        let at = found.iter().position(|(i, _)| i == id).unwrap_or_else(|| {
+            found.push((id.clone(), Vec::new()));
+            found.len() - 1
+        });
+        let moved = &mut found[at].1;
+        for op in moves {
+            let k = moved.iter().position(|(o, _)| *o == op).unwrap_or_else(|| {
+                moved.push((op, Vec::new()));
+                moved.len() - 1
+            });
+            for l in &labels {
+                if !moved[k].1.iter().any(|x| x == l) {
+                    moved[k].1.push(l.to_string());
                 }
             }
         }
-        let part = Part {
-            chains,
-            ops: expand(expr, &ops),
-        };
-        if part.chains.is_empty() || part.ops.is_empty() {
-            continue;
-        }
-        match out.iter_mut().find(|a| &a.id == id) {
-            Some(a) => a.parts.push(part),
-            None => out.push(Assembly {
-                id: id.clone(),
-                name: names.get(id).cloned().unwrap_or_default(),
-                parts: vec![part],
-            }),
-        }
     }
-    out
+    found
+        .into_iter()
+        .map(|(id, moved)| {
+            let mut parts: Vec<Part> = Vec::new();
+            for (op, labels) in moved {
+                match parts.iter_mut().find(|p| p.labels == labels) {
+                    Some(p) => p.ops.push(op),
+                    None => parts.push(Part {
+                        chains: Vec::new(),
+                        labels,
+                        ops: vec![op],
+                    }),
+                }
+            }
+            for p in &mut parts {
+                for l in &p.labels {
+                    let auth = &label_to_auth[l];
+                    if !p.chains.contains(auth) {
+                        p.chains.push(auth.clone());
+                    }
+                }
+                // Chains taken whole need no telling apart.
+                let whole = label_to_auth
+                    .iter()
+                    .all(|(l, auth)| !p.chains.contains(auth) || p.labels.contains(l));
+                if whole {
+                    p.labels.clear();
+                }
+            }
+            Assembly {
+                name: names.get(&id).cloned().unwrap_or_default(),
+                id,
+                parts,
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +595,30 @@ fn parse_op(s: &str) -> Option<Op> {
     Some(op)
 }
 
+/// The space group a file names, unless it is P1, which has nothing to add
+/// to the atoms listed.
+fn space_group<'a>(item: &impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let known = |v: &&str| !matches!(*v, "?" | "." | "");
+    let name = [
+        "_symmetry_space_group_name_H-M",
+        "_space_group_name_H-M_alt",
+        "_space_group.name_H-M_alt",
+        "_space_group_name_Hall",
+        "_symmetry_space_group_name_Hall",
+    ]
+    .iter()
+    .find_map(|n| item(n).filter(known));
+    if let Some(name) = name {
+        let bare: String = name.split_whitespace().collect();
+        return (!bare.eq_ignore_ascii_case("P1")).then(|| name.to_string());
+    }
+    ["_symmetry_Int_Tables_number", "_space_group_IT_number"]
+        .iter()
+        .find_map(|n| item(n).filter(known))
+        .filter(|n| *n != "1")
+        .map(|n| format!("number {n}"))
+}
+
 fn parse_small(text: &str, id: String, source: Source) -> Result<Structure> {
     let (items, tables) = read_blocks(text);
     let item = |name: &str| {
@@ -566,7 +661,7 @@ fn parse_small(text: &str, id: String, source: Source) -> Result<Structure> {
     let i_symbol = sites.col(&["_atom_site_type_symbol"]);
     let i_label = sites.col(&["_atom_site_label"]);
 
-    let ops: Vec<Op> = tables
+    let listed: Option<Vec<Op>> = tables
         .iter()
         .find_map(|t| {
             let c = t.col(&[
@@ -576,20 +671,24 @@ fn parse_small(text: &str, id: String, source: Source) -> Result<Structure> {
             ])?;
             Some(t.rows.iter().filter_map(|r| parse_op(&r[c])).collect())
         })
-        .filter(|ops: &Vec<Op>| !ops.is_empty())
-        .unwrap_or_else(|| {
-            vec![[
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            ]]
-        });
+        .filter(|ops: &Vec<Op>| !ops.is_empty());
 
     let mut b = Builder::new("CIF");
     b.cell = cell;
+    if listed.is_none() && fractional && cell.is_some() {
+        if let Some(group) = space_group(&item) {
+            b.notes.push(format!(
+                "Only the asymmetric unit is shown: the file names its space group, {group}, \
+                 but does not list the symmetry operations."
+            ));
+        }
+    }
+    let ops = listed.unwrap_or_else(|| vec![crate::assembly::IDENTITY]);
     // Fractional positions already placed, for weeding out the copies that
-    // symmetry puts on special positions.
-    let mut placed: Vec<[f32; 3]> = Vec::new();
+    // symmetry puts on special positions, and what was put there.
+    let mut placed: Vec<([f32; 3], Element)> = Vec::new();
+    // Elements left out of a site another has, and how many atoms of them.
+    let mut shared: Vec<(Element, Element, usize)> = Vec::new();
     for row in &sites.rows {
         let (Some(x), Some(y), Some(z)) = (number(&row[ix]), number(&row[iy]), number(&row[iz]))
         else {
@@ -630,7 +729,7 @@ fn parse_small(text: &str, id: String, source: Source) -> Result<Structure> {
                     *v = 0.0;
                 }
             }
-            let duplicate = placed.iter().any(|p| {
+            let duplicate = placed.iter().find(|(p, _)| {
                 let d: [f32; 3] = std::array::from_fn(|k| {
                     let d = g[k] - p[k];
                     d - d.round()
@@ -640,10 +739,16 @@ fn parse_small(text: &str, id: String, source: Source) -> Result<Structure> {
                 let v = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
                 v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < 0.01
             });
-            if duplicate {
+            if let Some(&(_, there)) = duplicate {
+                if there != element {
+                    match shared.iter_mut().find(|s| (s.0, s.1) == (there, element)) {
+                        Some(s) => s.2 += 1,
+                        None => shared.push((there, element, 1)),
+                    }
+                }
                 continue;
             }
-            placed.push(g);
+            placed.push((g, element));
             b.push(Record {
                 name: label,
                 element,
@@ -652,6 +757,15 @@ fn parse_small(text: &str, id: String, source: Source) -> Result<Structure> {
                 ..Record::default()
             });
         }
+    }
+    for (there, left_out, n) in shared {
+        b.notes.push(format!(
+            "{n} {} {} and {} between them; only {} is shown there.",
+            if n == 1 { "site has" } else { "sites have" },
+            there.symbol(),
+            left_out.symbol(),
+            there.symbol()
+        ));
     }
     if b.len() == 0 {
         bail!("no atoms found in CIF file");

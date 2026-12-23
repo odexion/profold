@@ -4,7 +4,7 @@
 use anyhow::{bail, Result};
 
 use super::element_or_number;
-use crate::protein::{Builder, Cell, Element, Record, Snapshot, Source, Structure};
+use crate::protein::{cut_short, Builder, Cell, Element, Record, Snapshot, Source, Structure};
 
 fn floats(line: &str) -> Vec<f32> {
     line.split_whitespace()
@@ -64,7 +64,7 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
                     })
                     .collect();
                 blocks.push((atoms, cell));
-                i += 2 + n;
+                i = (i + 2).saturating_add(n);
             }
             "ATOMS" => {
                 let mut atoms = Vec::new();
@@ -107,6 +107,7 @@ pub fn parse(text: &str, id: String, source: Source) -> Result<Structure> {
     }
     for (atoms, cell) in blocks {
         if atoms.len() != first.len() {
+            b.notes.push(cut_short(b.frames.len() + 1));
             break;
         }
         b.frames.push(Snapshot {

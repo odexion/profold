@@ -637,7 +637,7 @@ impl Workspace {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(path, &json);
+            let _ = settings::write_whole(&path, json.as_bytes());
         }
         self.saved = json;
     }

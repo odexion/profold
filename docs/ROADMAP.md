@@ -12,7 +12,7 @@ with what was left for later.
 | 2 | ~~**Periodic boundaries.**~~ | Done: wrap, make whole, unwrap in time, replicate. Left: a replicate size picker in the panel (the console takes any). | done |
 | 3 | ~~**Volumetric data and isosurfaces.**~~ | Done: cube, CCP4/MRC, OpenDX; solid or mesh, two lobes. Left: a histogram to pick the level on, see-through surfaces. | done |
 | 4 | ~~**Trajectory analysis with plots.**~~ | Done: RMSD, Rg, SASA, polar contacts, RMSF, secondary structure, fit frames. Left: true hydrogen bonds and salt bridges, a chosen reference and selection, exporting the series. | done |
-| 5 | ~~**Labels in 3D.**~~ | Done: residue, atom and free-text labels in the view, images and films. Left: measurements in images and films, saving labels with a session. | done |
+| 5 | ~~**Labels in 3D.**~~ | Done: residue, atom and free-text labels in the view, images and films. Left: measurements in images and films. | done |
 | 6 | **Expression selection and a modifier list.** `Position.Z > 10 && c_pe < -3` style selection over properties, and a stack of steps (select, slice, delete, colour code, replicate) re-run on every frame, as in OVITO's pipeline. | Turns 1 and 2 into a workflow; the selection language is half of it. | M–L |
 | 7 | **Materials analysis.** RDF, MSD, coordination number, cluster analysis, displacement from a reference frame, atomic strain, spatial binning, histograms and time averages, each exportable as a table. | OVITO's daily tools; needs 1 and the plot panel from 4. | M |
 | 8 | **More topology and trajectory formats.** PSF, AMBER prmtop and NetCDF, GROMACS TPR/TOP and TRR, H5MD, binary LAMMPS dumps; writing trajectories out. | Opens MD outputs as people have them; each reader is small, there are many. | M |
