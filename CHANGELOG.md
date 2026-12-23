@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-24
 
 ### Claude and Codex
 - **A chat bar along the foot of the window** (⌘J): type what you want in plain
