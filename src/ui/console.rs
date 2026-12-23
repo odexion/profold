@@ -51,13 +51,14 @@ pub const HELP: &[(&str, &str)] = &[
     ),
     ("record, record stop", "record a camera path, for movie … recorded"),
     ("run <script>", "run commands from a script file, one per line"),
+    ("mcp on|off", "let Claude and other MCP clients on this computer drive profold, or stop them"),
     ("undo, redo, help", ""),
 ];
 
 /// How an overlay is to be aligned, as the console has it: `by structure
 /// chain A on B`, any part of it left out.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct How {
+pub(super) struct How {
     method: Option<Method>,
     /// Of the structure laid over, and of the one under it. `auto` is none.
     chains: [Option<String>; 2],
@@ -96,7 +97,7 @@ impl How {
 
 /// What to overlay, and how: the longest ending that reads as `How`, off
 /// the end of the name or path it follows.
-fn overlay_words(text: &str) -> (&str, How) {
+pub(super) fn overlay_words(text: &str) -> (&str, How) {
     text.match_indices(char::is_whitespace)
         .find_map(|(at, _)| {
             let words: Vec<&str> = text[at..].split_whitespace().collect();
@@ -742,6 +743,18 @@ impl Viewer {
                 let lines: Vec<String> = text.lines().map(str::to_string).collect();
                 self.run_script(lines, cx);
                 format!("ran {rest}")
+            }
+            "mcp" => {
+                let dir = crate::link::dir().ok_or_else(|| anyhow!("there is no home folder"))?;
+                if !rest.is_empty() {
+                    crate::link::switch(&dir, on_off(rest)?)?;
+                    crate::link::refresh();
+                }
+                if crate::link::enabled(&dir) {
+                    "on: Claude and other MCP clients on this computer can drive profold".into()
+                } else {
+                    "off: nothing is listening".into()
+                }
             }
             "undo" => {
                 self.undo(false, cx);

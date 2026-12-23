@@ -2061,6 +2061,16 @@ fn move_frames(made: &Path, target: &Path, aside: &Path) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Where a film asked for at `path` goes: PNG frames to a folder, anything
+/// else to a file with its format's ending.
+pub fn target(format: Format, path: &Path) -> PathBuf {
+    match format {
+        // Twice: `a.b.png` has always made the folder `a`.
+        Format::Png => path.with_extension("").with_extension(""),
+        f => path.with_extension(f.extension()),
+    }
+}
+
 /// Draw every shot and write the film to `path`. When cancelled or failed
 /// it stops early and leaves what was at `path` as it was.
 pub fn export(job: &Job, path: &Path, progress: &Progress) -> Result<PathBuf> {
@@ -2071,11 +2081,7 @@ pub fn export(job: &Job, path: &Path, progress: &Progress) -> Result<PathBuf> {
             o.format.label()
         );
     }
-    let path = match o.format {
-        // Twice: `a.b.png` has always made the folder `a`.
-        Format::Png => path.with_extension("").with_extension(""),
-        f => path.with_extension(f.extension()),
-    };
+    let path = target(o.format, path);
     let name = path
         .file_name()
         .ok_or_else(|| anyhow!("{} is not a name for a film", path.display()))?;

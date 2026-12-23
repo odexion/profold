@@ -452,6 +452,57 @@ Either structure can be hidden, from the pills in the viewer or by clicking its
 row in the legend, so you can look at one on its own without losing the
 alignment or having to fetch it again.
 
+## Using it with Claude
+
+Claude can drive the profold window you have open: open and overlay structures,
+colour, select and measure, read the numbers back, and look at the view. It
+does so through an [MCP](https://modelcontextprotocol.io) server built into
+profold. Nothing listens until you turn it on:
+
+```sh
+profold mcp on
+```
+
+`profold mcp off` stops it again, and so does `mcp off` in the console.
+
+**Claude Code:**
+
+```sh
+claude mcp add --scope user profold -- profold mcp
+```
+
+**Claude Desktop:** in *Settings › Developer › Edit Config*, add profold with its
+whole path, then restart Claude:
+
+```json
+{
+  "mcpServers": {
+    "profold": { "command": "/Users/you/.local/bin/profold", "args": ["mcp"] }
+  }
+}
+```
+
+On Linux the path is `/home/you/.local/bin/profold`, and on Windows
+`C:\\Users\\you\\AppData\\Local\\Programs\\profold\\profold.exe`, with the
+backslashes doubled as here.
+
+Then ask, for example, *"Open 4HHB in profold and measure how far the iron of
+chain A's haem is from His 87."*
+
+| Tool | What it does | |
+| --- | --- | --- |
+| `run_command` | Runs console commands, and waits for each to finish | changes the view |
+| `save_files` | Runs commands that write files: `save` and `movie` | writes files |
+| `describe` | What is open, as data: chains, ligands, measurements, overlay, analysis | only reads |
+| `picture` | The view, as an image | only reads |
+| `list_commands` | Every command, and how atoms are selected | only reads |
+
+A file that is already there is not written over unless you say so. If profold
+is not running, `run_command` opens it, and works in a new tab beside the ones
+you had. The server is reached only from your own computer, with a secret token
+kept in `~/.profold/mcp` where only you can read it. What Claude reads from the
+window, pictures included, goes to Claude as anything you give it does.
+
 ## Folding
 
 Folding happens in a tab of its own, which you open from the **+** in the tab
@@ -613,6 +664,7 @@ cargo test --release readme_gallery -- --ignored
 | [`update.rs`](src/update.rs) | Checking GitHub releases, and replacing the app with a new one |
 | [`fetch.rs`](src/fetch.rs) | Input classification, RCSB / AlphaFold / UniProt / PubChem |
 | [`search.rs`](src/search.rs) | Search by name or gene across the PDB, UniProt and PubChem, and the ranking |
+| [`mcp.rs`](src/mcp.rs), [`link.rs`](src/link.rs), [`ui/remote.rs`](src/ui/remote.rs) | The MCP server, its line to the running window, and what the window does with it |
 | [`plugins/simplefold/`](src/plugins/simplefold/) | The folding plugin: jobs, settings, and the SimpleFold subprocess |
 | [`ui/`](src/ui/) | The GPUI views: the tabbed window, and the viewer each tab is |
 

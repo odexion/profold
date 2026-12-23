@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Claude
+- **Claude can drive profold**, through an MCP server built in: `profold mcp`.
+  It runs console commands and waits for them to finish, reads back what is
+  open as data (chains, ligands, measurements, an overlay's RMSD and
+  TM-scores, analysis), and sees the view as a picture. It works with Claude
+  Code, Claude Desktop and other MCP clients; the README says how to set it up.
+- **Off until you turn it on**, with `profold mcp on` or `mcp on` in the
+  console. Only programs on your own computer that can read your files can
+  reach it, and it never writes over a file unless told to.
+
 ## 0.6.0 — 2026-12-22
 
 ### Overlay

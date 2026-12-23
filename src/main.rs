@@ -17,6 +17,8 @@ mod fetch;
 mod formats;
 mod gpu;
 mod job;
+mod link;
+mod mcp;
 mod measure;
 mod movie;
 mod pbc;
@@ -53,6 +55,10 @@ fn main() {
         }
         println!("profold {}", update::VERSION);
         return;
+    }
+    // `profold mcp` is the other end of the line to a window, not a window.
+    if std::env::args().nth(1).is_some_and(|a| a == "mcp") {
+        std::process::exit(mcp::main(&std::env::args().skip(2).collect::<Vec<_>>()));
     }
     update::tidy();
     // Setting up the graphics card takes a moment; do it while the window
@@ -180,6 +186,9 @@ fn main() {
                 },
             )
             .unwrap();
+            if let Some(window) = cx.windows().first().and_then(|w| w.downcast()) {
+                ui::app::remote::listen(window, cx);
+            }
             cx.activate(true);
         });
 }
