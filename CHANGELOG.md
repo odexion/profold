@@ -7,16 +7,18 @@
   console commands and waits for them to finish, reads back what is open as
   data (chains, ligands, binding sites, measurements, overlays, analysis), and
   sees the view as a picture.
-- **`profold mcp connect claude-code`**, `claude-desktop` or `codex` sets it up in
-  one step. It uses the plan you are already signed in with there: no API key,
-  no credits.
+- **Connect, in the top bar**, sets up Claude Code, Claude Desktop or Codex at a
+  click, shows which are connected, and has the switch that lets them use the
+  window. It uses the plan you are already signed in with there: no API key,
+  no credits. `profold mcp connect claude-code`, `claude-desktop` or `codex`
+  does the same from a terminal.
 - **A guide for the model**, served by the server a topic at a time, so that it
   knows the commands and what the numbers mean.
 - **Where an overlay's two structures differ**, as data: the regions that lie
   furthest apart, substitutions, residues without a counterpart, and the whole
   alignment with each pair's distance on request.
-- **Off until you turn it on**, with `connect`, `profold mcp on` or `mcp on` in the
-  console. Only programs on your own computer that can read your files can
+- **Off until you turn it on**, in that menu, with `profold mcp on`, or `mcp on` in
+  the console. Only programs on your own computer that can read your files can
   reach it, and it never writes over a file unless told to.
 
 ### Side panel

@@ -51,6 +51,7 @@ actions!(
         SaveStructurePdb,
         SaveStructureCif,
         SaveSession,
+        ConnectAgents,
         FocusSelection,
         ToggleSpin,
         ToggleRock,
@@ -217,6 +218,7 @@ pub fn menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("About profold", About),
                 MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::action("Connect Claude or Codex…", ConnectAgents),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
@@ -1450,6 +1452,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SaveStructureCif, _, cx| {
                 this.active()
                     .update(cx, |tab, cx| tab.save_structure(true, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ConnectAgents, _, cx| {
+                this.tabs[this.active].update(cx, |v, cx| v.show_agents(cx))
             }))
             .on_action(cx.listener(|this, _: &SaveSession, _, cx| {
                 this.active().update(cx, |tab, cx| tab.save_session(cx))

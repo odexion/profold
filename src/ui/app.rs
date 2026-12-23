@@ -28,6 +28,8 @@ use crate::formats::write;
 use crate::job::{self, Event, Outcome};
 use crate::select::Selection;
 
+#[path = "agents.rs"]
+mod agents;
 #[path = "console.rs"]
 mod console;
 #[path = "export.rs"]
@@ -558,6 +560,8 @@ enum Dropdown {
     AlignReference,
     AlignMobile,
     Save,
+    /// Claude and Codex, to be let into the window.
+    Agents,
     /// The viewport's own choices, folded into menus in a narrow window.
     Repr,
     Style,
@@ -619,6 +623,8 @@ pub struct Viewer {
     /// The parts of the panel opened or closed by hand; the others are as
     /// they come.
     folds: std::collections::HashMap<Part, bool>,
+    /// What the Connect menu knows of Claude and Codex.
+    agents: agents::Agents,
     show_reference: bool,
     show_prediction: bool,
     scene: Arc<Scene>,
@@ -946,6 +952,7 @@ impl Viewer {
             overlay_chains: [None, None],
             alignment_open: false,
             folds: Default::default(),
+            agents: Default::default(),
             show_reference: true,
             show_prediction: true,
             scene: Arc::new(Scene::default()),
@@ -5865,6 +5872,9 @@ fn sentence_case(text: &str) -> String {
 impl Viewer {
     fn toggle(&mut self, which: Dropdown, cx: &mut Context<Self>) {
         self.open = (self.open != Some(which)).then_some(which);
+        if self.open == Some(Dropdown::Agents) {
+            self.look_for_agents(cx);
+        }
         cx.notify();
     }
 
@@ -5950,6 +5960,12 @@ impl Viewer {
                     ))
                 })
             })
+            // A phone's width has no room for it beside the others; an empty
+            // tab has.
+            .when(
+                !self.narrow || !loaded || self.open == Some(Dropdown::Agents),
+                |d| d.child(self.agents_tab(cx)),
+            )
             .child(div().flex_1())
             .children(self.recording_badge(cx))
             .when(loaded, |d| {
@@ -12638,6 +12654,42 @@ mod ui_tests {
         });
         cx.run_until_parked();
         (view, cx)
+    }
+
+    #[gpui::test]
+    fn claude_and_codex_are_connected_from_a_menu(cx: &mut TestAppContext) {
+        use crate::connect::State;
+        // In a tab with nothing in it too.
+        let (view, cx) = cx.add_window_view(|window, cx| Viewer::new(Mode::View, window, cx));
+        cx.run_until_parked();
+        click(cx, "tab-connect");
+        assert_eq!(
+            view.update(cx, |this, _| this.agents.states),
+            Some([State::Ready, State::Missing, State::Connected])
+        );
+        // One to connect, one to get; the third is set up.
+        assert!(cx.debug_bounds("get-1").is_some());
+        assert!(cx.debug_bounds("connect-2").is_none());
+        click(cx, "connect-0");
+        assert_eq!(
+            view.update(cx, |this, _| this.agents.states.unwrap()[0]),
+            State::Connected
+        );
+        assert!(cx.debug_bounds("agents-said").is_some());
+        // Connecting lets them in, and the switch shuts them out.
+        let let_in = || crate::link::enabled(&agents::home().unwrap());
+        assert!(let_in());
+        click(cx, "agents-off");
+        assert!(!let_in());
+        click(cx, "agents-on");
+        assert!(let_in());
+        click(cx, "agents-off");
+        // It stays inside a narrow window.
+        cx.simulate_resize(gpui::size(px(380.), px(700.)));
+        cx.run_until_parked();
+        let on = cx.debug_bounds("agents-on").unwrap();
+        assert!(on.right() < px(380.), "{on:?}");
+        let _ = std::fs::remove_dir_all(agents::home().unwrap());
     }
 
     #[gpui::test]

@@ -5,8 +5,12 @@
 //! are used. Claude Desktop has only a file, which is added to, with the file
 //! as it was kept beside it. Nothing here signs in, or asks for a key.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+#[cfg(unix)]
+use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
@@ -34,11 +38,30 @@ impl Client {
         Self::ALL.iter().find(named).map(|(_, c)| *c)
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Client::ClaudeCode => "Claude Code",
             Client::ClaudeDesktop => "Claude Desktop",
             Client::Codex => "Codex",
+        }
+    }
+
+    pub fn site(self) -> &'static str {
+        match self {
+            Client::ClaudeCode => "https://claude.com/claude-code",
+            Client::ClaudeDesktop => "https://claude.ai/download",
+            Client::Codex => "https://developers.openai.com/codex",
+        }
+    }
+
+    /// What to do next, in a line, for whoever connected it from the window.
+    pub fn next(self) -> &'static str {
+        match self {
+            Client::ClaudeCode => "Connected. Start a new Claude Code session, and ask.",
+            Client::ClaudeDesktop => {
+                "Connected. Quit Claude Desktop and open it again, start a new chat, and ask."
+            }
+            Client::Codex => "Connected. Start a new Codex session, and ask.",
         }
     }
 
@@ -60,6 +83,81 @@ impl Client {
             }
         }
     }
+}
+
+/// How a client stands with this profold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    /// Not installed, as far as can be seen.
+    Missing,
+    Ready,
+    /// Set up for another profold.
+    Elsewhere,
+    Connected,
+}
+
+/// How `client` stands, changing nothing.
+pub fn state(client: Client) -> State {
+    let exe = own_path().unwrap_or_default();
+    match client {
+        Client::ClaudeCode if program("claude", client).is_err() => State::Missing,
+        // Asked, it would start every server it has to see how they are.
+        Client::ClaudeCode => {
+            let file = match std::env::var_os("CLAUDE_CONFIG_DIR") {
+                Some(dir) => Some(PathBuf::from(dir)),
+                None => dirs::home_dir(),
+            };
+            let all = file.map(|dir| settings(&dir.join(".claude.json")));
+            stands(&all.unwrap_or_default()["mcpServers"][NAME], &exe)
+        }
+        Client::Codex => match program("codex", client) {
+            Err(_) => State::Missing,
+            Ok(codex) => match run(&codex, &["mcp", "get", NAME, "--json"]) {
+                Ok((true, said)) => stands(&first_json(&said)["transport"], &exe),
+                _ => State::Ready,
+            },
+        },
+        Client::ClaudeDesktop => match desktop_dirs() {
+            Err(_) => State::Missing,
+            Ok(dirs) => dirs
+                .iter()
+                .map(|dir| {
+                    let all = settings(&dir.join(CONFIG));
+                    stands(&all["mcpServers"][NAME], &exe)
+                })
+                .find(|s| *s != State::Connected)
+                .unwrap_or(State::Connected),
+        },
+    }
+}
+
+/// A client's settings, or nothing where they cannot be read.
+fn settings(path: &Path) -> Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+/// What a client's entry for profold says, if it has one.
+fn stands(entry: &Value, exe: &str) -> State {
+    if entry.is_null() {
+        State::Ready
+    } else if entry["command"] == exe && entry["args"] == json!(["mcp"]) {
+        State::Connected
+    } else {
+        State::Elsewhere
+    }
+}
+
+/// The JSON in what a command said, which may have a warning before it.
+fn first_json(said: &str) -> Value {
+    said.find('{')
+        .and_then(|at| {
+            let mut read = serde_json::Deserializer::from_str(&said[at..]).into_iter();
+            read.next()?.ok()
+        })
+        .unwrap_or_default()
 }
 
 /// What was found and done about the client's entry for profold.
@@ -132,28 +230,93 @@ fn own_path() -> Result<String> {
 /// A client's command, on the path or where its installer puts it.
 fn program(name: &str, client: Client) -> Result<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
-    let beside = std::env::join_paths([home.join(".local/bin")]).ok();
-    which::which(name)
-        .or_else(|_| which::which_in(name, beside, &home))
+    which::which_in(name, Some(search_path()), &home)
         .map_err(|_| not_installed(client, &format!("there is no `{name}` command")))
 }
 
+/// Where commands are looked for: the path profold was given, where their
+/// installers put them, and, for a window opened from the Dock or a desktop,
+/// which is given next to nothing, what a terminal would have. Codex and
+/// Claude Code can be scripts, and find what runs them there too.
+fn search_path() -> &'static OsString {
+    static PATH: OnceLock<OsString> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        #[cfg(unix)]
+        if std::env::var_os("TERM").is_none() {
+            dirs.extend(shells_path(Duration::from_secs(5)));
+        }
+        let home = dirs::home_dir().unwrap_or_default();
+        dirs.extend(
+            [".local/bin", ".bun/bin", ".volta/bin", ".npm-global/bin"].map(|d| home.join(d)),
+        );
+        if cfg!(unix) {
+            dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+        }
+        std::env::join_paths(dirs).unwrap_or_default()
+    })
+}
+
+/// The path the user's shell sets up for a terminal. A shell that has not
+/// answered in `most` is let go.
+#[cfg(unix)]
+fn shells_path(most: Duration) -> Vec<PathBuf> {
+    let Some(shell) = std::env::var_os("SHELL") else {
+        return Vec::new();
+    };
+    path_from(Path::new(&shell), most).unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn path_from(shell: &Path, most: Duration) -> Option<Vec<PathBuf>> {
+    use std::io::Read;
+    // Settings may greet whoever starts the shell, so the answer is marked.
+    const MARK: &str = "profold-path:";
+    let mut child = Command::new(shell)
+        .args(["-l", "-i", "-c"])
+        .arg(format!("echo; echo {MARK}; printenv PATH; echo {MARK}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (send, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let _ = out.read_to_end(&mut said);
+        let _ = send.send(said);
+    });
+    let said = answer.recv_timeout(most);
+    let _ = child.kill();
+    let _ = child.wait();
+    let said = String::from_utf8_lossy(&said.ok()?).into_owned();
+    let path = said.split(MARK).nth(1)?.trim();
+    Some(std::env::split_paths(path).collect())
+}
+
 fn not_installed(client: Client, why: &str) -> anyhow::Error {
-    let get = match client {
-        Client::ClaudeCode => "Install it from https://claude.com/claude-code",
-        Client::ClaudeDesktop => "Install it from https://claude.ai/download, open it once",
-        Client::Codex => "Install it from https://developers.openai.com/codex",
+    let open = match client {
+        Client::ClaudeDesktop => ", open it once",
+        _ => "",
     };
     anyhow::anyhow!(
-        "{} does not seem to be installed: {why}. {get}, sign in, and run this again.",
-        client.label()
+        "{} does not seem to be installed: {why}. Install it from {}{open}, sign in, and run \
+         this again.",
+        client.label(),
+        client.site()
     )
 }
 
 /// Run a client's command: whether it did it, and all it said.
 fn run(program: &Path, args: &[&str]) -> Result<(bool, String)> {
     let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null());
+    command
+        .args(args)
+        .env("PATH", search_path())
+        .stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -200,15 +363,7 @@ fn codex(codex: &Path, exe: &str) -> Result<Done> {
     let (there, said) = run(codex, &["mcp", "get", NAME, "--json"])?;
     let mut done = Done::Added;
     if there {
-        // It may have a warning to give before the JSON.
-        let is: Value = said
-            .find('{')
-            .and_then(|at| {
-                let mut read = serde_json::Deserializer::from_str(&said[at..]).into_iter();
-                read.next()?.ok()
-            })
-            .unwrap_or_default();
-        let how = &is["transport"];
+        let how = &first_json(&said)["transport"];
         if how["command"] == exe && how["args"] == json!(["mcp"]) {
             return Ok(Done::Already);
         }
@@ -352,6 +507,52 @@ mod tests {
 
     fn read(dir: &Path) -> String {
         std::fs::read_to_string(dir.join(CONFIG)).unwrap()
+    }
+
+    #[test]
+    fn an_entry_says_how_a_client_stands() {
+        let entry = |v: Value| stands(&v, "/x/profold");
+        assert_eq!(entry(Value::Null), State::Ready);
+        assert_eq!(
+            entry(json!({ "type": "stdio", "command": "/x/profold", "args": ["mcp"] })),
+            State::Connected
+        );
+        assert_eq!(
+            entry(json!({ "command": "/old/profold", "args": ["mcp"] })),
+            State::Elsewhere
+        );
+        assert_eq!(entry(json!({ "command": "/x/profold" })), State::Elsewhere);
+        let said = "warning: {old}\n{\"transport\": {}}";
+        assert!(first_json(said).is_null());
+        assert_eq!(first_json("hm\n{\"a\": 1}\nbye")["a"], 1);
+    }
+
+    /// What a terminal's path is, past what its settings print, and without
+    /// waiting on a shell that hangs.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_is_asked_for_its_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new();
+        let shell = |name: &str, first: &str| {
+            let path = dir.0.join(name);
+            // Called with -l -i -c and what to run.
+            let text =
+                format!("#!/bin/sh\n{first}\nexport PATH='/a b/bin:/usr/bin:/bin'\neval \"$4\"\n");
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let long = Duration::from_secs(20);
+        assert_eq!(
+            path_from(&shell("greets", "echo Welcome; echo /not/this"), long).unwrap(),
+            ["/a b/bin", "/usr/bin", "/bin"].map(PathBuf::from)
+        );
+        let start = std::time::Instant::now();
+        let hung = shell("hangs", "exec sleep 30");
+        assert!(path_from(&hung, Duration::from_millis(200)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(path_from(Path::new("/no/such/shell"), long).is_none());
     }
 
     #[test]

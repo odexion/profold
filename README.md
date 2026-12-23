@@ -465,8 +465,11 @@ plan. There is no API key and there are no API credits to buy, and profold never
 asks for, sees or keeps your login. What it uses counts towards your plan's
 limits.
 
-Install the app you want, sign in to it as you usually do, then run the line for
-it, once:
+Install the app you want and sign in to it as you usually do. Then open
+**Connect** in profold's top bar and click *Connect* beside it, once. The same
+menu has the switch that lets them use the window, or stops them.
+
+From a terminal, these do the same:
 
 ```sh
 profold mcp connect claude-code
@@ -486,8 +489,8 @@ tools:
 Sonnet is enough for this and uses less of your plan than Opus. The server
 carries its own guide, so the model needs to know nothing of profold beforehand.
 
-`profold mcp off` stops all of it, and so does `mcp off` in the console; nothing
-listens unless it is on.
+The switch in the menu stops all of it, and so do `profold mcp off` and `mcp off`
+in the console; nothing listens unless it is on.
 
 <details>
 <summary>What <code>connect</code> does, and other clients</summary>
@@ -693,7 +696,7 @@ cargo test --release readme_gallery -- --ignored
 | [`fetch.rs`](src/fetch.rs) | Input classification, RCSB / AlphaFold / UniProt / PubChem |
 | [`search.rs`](src/search.rs) | Search by name or gene across the PDB, UniProt and PubChem, and the ranking |
 | [`mcp.rs`](src/mcp.rs), [`link.rs`](src/link.rs), [`ui/remote.rs`](src/ui/remote.rs) | The MCP server, its line to the running window, and what the window does with it |
-| [`connect.rs`](src/connect.rs) | `profold mcp connect`: registering it with Claude and Codex |
+| [`connect.rs`](src/connect.rs), [`ui/agents.rs`](src/ui/agents.rs) | Registering it with Claude and Codex, and the Connect menu |
 | [`plugins/simplefold/`](src/plugins/simplefold/) | The folding plugin: jobs, settings, and the SimpleFold subprocess |
 | [`ui/`](src/ui/) | The GPUI views: the tabbed window, and the viewer each tab is |
 
