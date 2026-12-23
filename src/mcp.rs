@@ -47,7 +47,7 @@ const OFF: &str = "profold is not letting other programs drive it. The user can 
     (Cmd+K or Ctrl+K).";
 const NO_WINDOW: &str = "No profold window is open. run_command opens one.";
 
-const INSTRUCTIONS: &str = "profold is a molecular viewer the user has open on their screen. \
+pub const INSTRUCTIONS: &str = "profold is a molecular viewer the user has open on their screen. \
     Before a task, read the guide topic that covers it (guide with no topic lists them): it has \
     the exact commands and what the numbers mean. Read \"compare\" before overlaying two \
     proteins. The usual loop: describe what is open, run_command, describe again for numbers or \
@@ -95,7 +95,9 @@ pub fn main(args: &[String]) -> i32 {
     };
     match words[..] {
         [] => {
-            let server = Server::new(dir, Box::new(open_window), std::io::stdout());
+            // Started by a window for its own chat bar, it is for that one.
+            let key = std::env::var(link::KEY).ok();
+            let server = Server::new(dir, key, Box::new(open_window), std::io::stdout());
             server.serve(std::io::stdin().lock());
             0
         }
@@ -337,6 +339,8 @@ type Waiting = (Value, Arc<Call>, Value, bool);
 
 pub struct Server<W> {
     dir: PathBuf,
+    /// The key of the one window this is for, where it is for one.
+    only: Option<String>,
     open_window: Opener,
     out: Mutex<W>,
     calls: Mutex<HashMap<String, Arc<Call>>>,
@@ -345,9 +349,10 @@ pub struct Server<W> {
 }
 
 impl<W: Write + Send + 'static> Server<W> {
-    pub fn new(dir: PathBuf, open_window: Opener, out: W) -> Arc<Self> {
+    pub fn new(dir: PathBuf, only: Option<String>, open_window: Opener, out: W) -> Arc<Self> {
         Arc::new(Server {
             dir,
+            only,
             open_window,
             out: Mutex::new(out),
             calls: Mutex::default(),
@@ -574,7 +579,7 @@ impl<W: Write + Send + 'static> Server<W> {
         token: &Value,
         call: &Call,
     ) -> Result<Value> {
-        if !link::enabled(&self.dir) {
+        if self.only.is_none() && !link::enabled(&self.dir) {
             bail!(OFF);
         }
         let mut steps = 0;
@@ -591,8 +596,13 @@ impl<W: Write + Send + 'static> Server<W> {
         let mut opened = false;
         loop {
             let last = self.last.lock().expect("not poisoned").clone();
-            let line = match link::connect(&self.dir, last.as_deref()) {
+            let found = match &self.only {
+                Some(key) => link::reach(key),
+                None => link::connect(&self.dir, last.as_deref()),
+            };
+            let line = match found {
                 Some(line) => line,
+                None if self.only.is_some() => bail!("the window this was asked in has closed"),
                 None if opens && !opened => {
                     opened = true;
                     progress("Opening profold");
@@ -620,6 +630,9 @@ impl<W: Write + Send + 'static> Server<W> {
             // A Mac app goes on without its window; there is nothing there
             // to drive, and it has stopped listening.
             if answer["gone"] == true {
+                if self.only.is_some() {
+                    bail!("the window this was asked in has closed");
+                }
                 let _ = std::fs::remove_file(window);
                 continue;
             }
@@ -772,6 +785,7 @@ pub mod tests {
         let out = Kept::default();
         let server = Server::new(
             dir.to_path_buf(),
+            None,
             Box::new(|| bail!("no window in a test")),
             out.clone(),
         );

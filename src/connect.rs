@@ -208,7 +208,7 @@ pub fn connect(client: Client) -> Result<String> {
 }
 
 /// Where this profold is, to be started from there later.
-fn own_path() -> Result<String> {
+pub fn own_path() -> Result<String> {
     let exe = std::env::current_exe().context("could not tell where profold is")?;
     // A Mac app opened where it was downloaded is run from a copy that goes
     // away with it.
@@ -228,7 +228,7 @@ fn own_path() -> Result<String> {
 }
 
 /// A client's command, on the path or where its installer puts it.
-fn program(name: &str, client: Client) -> Result<PathBuf> {
+pub fn program(name: &str, client: Client) -> Result<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     which::which_in(name, Some(search_path()), &home)
         .map_err(|_| not_installed(client, &format!("there is no `{name}` command")))
@@ -238,7 +238,7 @@ fn program(name: &str, client: Client) -> Result<PathBuf> {
 /// installers put them, and, for a window opened from the Dock or a desktop,
 /// which is given next to nothing, what a terminal would have. Codex and
 /// Claude Code can be scripts, and find what runs them there too.
-fn search_path() -> &'static OsString {
+pub fn search_path() -> &'static OsString {
     static PATH: OnceLock<OsString> = OnceLock::new();
     PATH.get_or_init(|| {
         let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")

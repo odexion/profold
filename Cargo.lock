@@ -4372,6 +4372,7 @@ dependencies = [
  "pollster 0.4.0",
  "raw-window-handle",
  "rayon",
+ "ring",
  "serde_json",
  "sha2 0.10.9",
  "smallvec",

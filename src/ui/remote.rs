@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use base64::Engine as _;
-use gpui::{App, AsyncApp, Entity, WindowHandle};
+use gpui::{App, AsyncApp, Entity, WeakEntity, WindowHandle};
 use serde_json::{json, Value};
 
 use super::console::{overlay_words, HELP};
@@ -22,6 +22,7 @@ use crate::movie;
 use crate::protein::{Ss, Structure};
 use crate::render::{self, Camera};
 use crate::theme;
+use crate::ui::chat::Chat;
 use crate::ui::workspace::Workspace;
 
 /// How often a command under way is looked in on.
@@ -68,13 +69,21 @@ pub fn listen(window: WindowHandle<Workspace>, cx: &mut App) {
     })
     .detach();
     cx.spawn(async move |cx| {
-        serve(window, inbox, cx).await;
+        serve(window, inbox, None, cx).await;
         link::close();
     })
     .detach();
 }
 
-async fn serve(window: WindowHandle<Workspace>, inbox: Arc<Inbox>, cx: &mut AsyncApp) {
+/// Do what comes to `inbox`. From the chat bar's Codex, `chat` is the bar:
+/// it says whether anything may be done now, and the user is asked there
+/// before a file is written.
+pub async fn serve(
+    window: WindowHandle<Workspace>,
+    inbox: Arc<Inbox>,
+    chat: Option<WeakEntity<Chat>>,
+    cx: &mut AsyncApp,
+) {
     loop {
         let job = inbox.next().await;
         if job.cancelled.load(Ordering::SeqCst) {
@@ -84,14 +93,24 @@ async fn serve(window: WindowHandle<Workspace>, inbox: Arc<Inbox>, cx: &mut Asyn
             let _ = job.reply.send(json!({ "gone": true }));
             return;
         }
-        let answer = answer(&window, &job, cx)
+        let answer = answer(&window, &job, chat.as_ref(), cx)
             .await
             .unwrap_or_else(|e| json!({ "text": format!("{e:#}"), "failed": true }));
         let _ = job.reply.send(answer);
     }
 }
 
-async fn answer(window: &WindowHandle<Workspace>, job: &Job, cx: &mut AsyncApp) -> Result<Value> {
+async fn answer(
+    window: &WindowHandle<Workspace>,
+    job: &Job,
+    chat: Option<&WeakEntity<Chat>>,
+    cx: &mut AsyncApp,
+) -> Result<Value> {
+    if let Some(chat) = chat {
+        if !chat.read_with(cx, |c, _| c.lets_in())? {
+            bail!("nothing is being asked in profold's chat bar now");
+        }
+    }
     let args = &job.ask["args"];
     let tool = job.ask["tool"].as_str().unwrap_or_default();
     let place = args["tab"].as_u64().map(|n| n as usize);
@@ -99,22 +118,33 @@ async fn answer(window: &WindowHandle<Workspace>, job: &Job, cx: &mut AsyncApp) 
         "run_command" | "save_files" => {
             let new = args["new_tab"].as_bool().unwrap_or(false);
             let viewer = window.update(cx, |this, window, cx| -> Result<_> {
+                let typing = this.chat().read(cx).is_typed_in(window, cx);
                 if let Some(n) = place {
                     find(this, Some(n))?;
                     this.activate(n - 1, window, cx);
                 }
                 let front = this.active();
                 let blank = front.read(cx).is_blank() && front.read(cx).mode() == Mode::View;
-                Ok(if new && !blank {
+                let tab = if new && !blank {
                     this.add(Mode::View, window, cx)
                 } else {
                     front
-                })
+                };
+                // Whoever is typing the next question goes on typing it.
+                if typing {
+                    this.chat().read(cx).take_caret(window, cx);
+                }
+                Ok(tab)
             })??;
             let run = Run {
                 viewer,
                 job,
-                cwd: job.ask["cwd"].as_str().map(PathBuf::from),
+                cwd: match chat {
+                    // The chat's Codex is nowhere in particular.
+                    Some(_) => dirs::download_dir().or_else(dirs::home_dir),
+                    None => job.ask["cwd"].as_str().map(PathBuf::from),
+                },
+                chat,
                 files: tool == "save_files",
                 overwrite: args["overwrite"].as_bool().unwrap_or(false),
             };
@@ -257,6 +287,8 @@ struct Run<'a> {
     viewer: Entity<Viewer>,
     job: &'a Job,
     cwd: Option<PathBuf>,
+    /// Where the user is asked about files, if they are to be.
+    chat: Option<&'a WeakEntity<Chat>>,
     files: bool,
     overwrite: bool,
 }
@@ -326,6 +358,9 @@ impl Run<'_> {
                 );
             }
         }
+        if let (Some(path), Some(chat)) = (&writes, self.chat) {
+            self.allowed(path, chat, cx).await?;
+        }
         // What the user set going comes first: opening while something else
         // opens does nothing.
         self.settle(cx).await?;
@@ -393,6 +428,31 @@ impl Run<'_> {
                 _ => Ok(text),
             }
         })?
+    }
+
+    /// Ask the user, in the chat bar, whether this file may be written.
+    async fn allowed(&self, path: &Path, chat: &WeakEntity<Chat>, cx: &mut AsyncApp) -> Result<()> {
+        let there = || path.symlink_metadata().is_ok();
+        let over = there();
+        chat.update(cx, |c, cx| c.ask_to_save(path.into(), over, cx))?;
+        let mut told = Instant::now();
+        let may = loop {
+            if let Some(may) = chat.update(cx, |c, cx| c.may_save(cx))? {
+                break may;
+            }
+            let doing = "Waiting for the user to allow the file".to_string();
+            if let Err(e) = self.wait(&mut told, doing, cx).await {
+                chat.update(cx, |c, cx| c.stop_asking_to_save(cx))?;
+                return Err(e);
+            }
+        };
+        if !may {
+            bail!("the user did not allow it; do not try again unless they ask");
+        }
+        if !over && there() {
+            bail!("{} has come to be there meanwhile", path.display());
+        }
+        Ok(())
     }
 
     /// Wait until nothing is opening, searching, aligning, being worked out
@@ -1023,11 +1083,11 @@ mod tests {
             let inbox = Arc::new(Inbox::default());
             let listener = Listener::start(&link, inbox.clone()).unwrap();
             cx.update(|cx| {
-                cx.spawn(async move |cx| serve(window, inbox, cx).await)
+                cx.spawn(async move |cx| serve(window, inbox, None, cx).await)
                     .detach()
             });
             let out = Kept::default();
-            let server = Server::new(link, Box::new(|| bail!("one is open")), out.clone());
+            let server = Server::new(link, None, Box::new(|| bail!("one is open")), out.clone());
             let (type_, typed) = mpsc::channel();
             std::thread::spawn(move || server.serve(BufReader::new(Typed(typed))));
             let mut desk = Desk {

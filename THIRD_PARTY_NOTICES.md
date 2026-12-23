@@ -11,6 +11,7 @@ with, the third-party software and data listed here, each under its own terms.
 | [wgpu](https://wgpu.rs) | MIT OR Apache-2.0 | GPU rendering |
 | [Inter](https://rsms.me/inter/) | SIL Open Font License 1.1 ([`assets/fonts/Inter-LICENSE`](assets/fonts/Inter-LICENSE)) | The typeface for captions and labels written into films |
 | [Quicksand](https://github.com/andrew-paglinawan/QuicksandFamily) | SIL Open Font License 1.1 ([`assets/fonts/Quicksand-LICENSE`](assets/fonts/Quicksand-LICENSE)) | The typeface for the wordmark |
+| [ChatGPT logo](https://developers.openai.com/siwc) ([`assets/icons/chatgpt.svg`](assets/icons/chatgpt.svg)) | OpenAI's trademark, not under profold's license | On the *Continue with ChatGPT* button, as OpenAI asks of apps that offer it. profold is not made or endorsed by OpenAI. |
 | [ab_glyph](https://github.com/alexheretic/ab-glyph) | Apache-2.0 | Drawing text into films |
 | [rayon](https://github.com/rayon-rs/rayon), [image](https://github.com/image-rs/image), [ureq](https://github.com/algesten/ureq), [flate2](https://github.com/rust-lang/flate2-rs), [serde_json](https://github.com/serde-rs/json) and others | MIT OR Apache-2.0 | |
 

@@ -18,6 +18,7 @@ use crate::render::{Repr, Style};
 use crate::settings;
 use crate::theme;
 use crate::ui::app::{divide, item, menu, swallow, Mode, Tip, Viewer};
+use crate::ui::chat::{Chat, Hidden};
 use crate::update::{self, Status};
 
 actions!(
@@ -52,6 +53,7 @@ actions!(
         SaveStructureCif,
         SaveSession,
         ConnectAgents,
+        ToggleChat,
         FocusSelection,
         ToggleSpin,
         ToggleRock,
@@ -186,6 +188,7 @@ pub fn bind_keys(cx: &mut App) {
         gpui::KeyBinding::new("secondary-/", ShowShortcuts, None),
         gpui::KeyBinding::new("secondary-z", Undo, None),
         gpui::KeyBinding::new("secondary-k", ToggleConsole, None),
+        gpui::KeyBinding::new("secondary-j", ToggleChat, None),
         gpui::KeyBinding::new("secondary-shift-z", Redo, None),
         gpui::KeyBinding::new(STYLE_KEYS[0], StyleIllustrative, None),
         gpui::KeyBinding::new(STYLE_KEYS[1], StyleFlat, None),
@@ -287,6 +290,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
                 MenuItem::action("Console", ToggleConsole),
+                MenuItem::action("Chat Bar", ToggleChat),
                 MenuItem::separator(),
                 MenuItem::action("Enter Full Screen", ToggleFullScreen),
             ],
@@ -362,6 +366,8 @@ pub struct Workspace {
     /// The window's width before the panel went under the view and the
     /// window was made phone-shaped, to go back to.
     landscape: Option<gpui::Pixels>,
+    /// The bar along the foot, to ask for things in plain words.
+    chat: Entity<Chat>,
 }
 
 /// A tab being dragged along the bar, by where it was.
@@ -389,7 +395,14 @@ impl Render for TabGhost {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let handle = gpui::WindowHandle::new(window.window_handle().window_id());
+        let chat = cx.new(|cx| Chat::new(handle, cx));
+        cx.subscribe_in(&chat, window, |this, _, _: &Hidden, window, cx| {
+            window.focus(&this.active().read(cx).focus_handle(cx));
+        })
+        .detach();
         let mut this = Workspace {
+            chat,
             tabs: Vec::new(),
             active: 0,
             adding: false,
@@ -685,6 +698,10 @@ impl Workspace {
     /// The tab in front.
     pub fn active(&self) -> Entity<Viewer> {
         self.tabs[self.active].clone()
+    }
+
+    pub fn chat(&self) -> &Entity<Chat> {
+        &self.chat
     }
 
     /// Every tab, in the bar's order, and which is in front.
@@ -1490,6 +1507,9 @@ impl Render for Workspace {
                 this.active()
                     .update(cx, |tab, cx| tab.toggle_console(window, cx))
             }))
+            .on_action(cx.listener(|this, _: &ToggleChat, window, cx| {
+                this.chat.update(cx, |chat, cx| chat.toggle(window, cx))
+            }))
             .on_action(cx.listener(|this, _: &Redo, _, cx| {
                 this.active().update(cx, |tab, cx| tab.undo(true, cx))
             }))
@@ -1535,6 +1555,7 @@ impl Render for Workspace {
                     .overflow_hidden()
                     .child(self.tabs[self.active].clone()),
             )
+            .child(self.chat.clone())
     }
 }
 

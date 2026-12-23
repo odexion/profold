@@ -131,6 +131,9 @@ Settings, the folding environment and its weights live in `~/.profold` (and
   you recorded by hand, with smoothing between frames. Export as GIF or PNG
   frames, or with ffmpeg as MP4 or transparent WebM or ProRes, at up to 4K, with
   a frame counter, simulation time, a scale bar, the colour legend and a caption.
+- **A chat bar** (⌘J): say what you want in plain words, and watch the window do
+  it, on your own ChatGPT or Claude plan (see
+  [below](#using-it-with-claude-or-codex)).
 - **A console** (⌘K) for every command, `profold --run script.txt` to run a
   script of them, undo and redo, and sessions that reopen as they were left.
 
@@ -231,7 +234,7 @@ rays, for soft shadows, ambient occlusion and smooth edges, and saved images
 with it. **Film › Export film…** (⇧⌘E) makes an animation of it (see
 [Pictures and films](#pictures-and-films)). **Save** writes the structure, a
 chain or a binding site as PDB or mmCIF, or the whole session as a `.profold`
-file. ⌘K opens the console, where every command can be typed, and ⌘/ lists the
+file. ⌘K opens the console, where every command can be typed, ⌘J goes to the chat bar, and ⌘/ lists the
 shortcuts.
 
 <br clear="right">
@@ -459,11 +462,55 @@ window you have open: *"Overlay myoglobin 1MBN on chain A of 4HHB and tell me
 where they differ."* It opens, overlays, colours, selects and measures, reads
 the numbers back and looks at the view, while you watch.
 
-It runs in the app you already have, on the plan you are signed in with there:
+There is no API key and there are no API credits to buy: it runs on your own
+Claude or ChatGPT plan, and what it uses counts towards that plan's limits. Ask
+from the bar in profold, or from the app you already have.
+
+### From the chat bar
+
+Type in **Ask profold to…** along the foot of the window (⌘J goes there). The
+name beside it chooses who answers, and is remembered.
+
+- **Codex answers in profold.** You need [Codex](https://developers.openai.com/codex)
+  installed. The first time, *Continue with ChatGPT* signs you in, in your
+  browser, on OpenAI's own page. What you ask next goes on from there; *Stop*
+  ends an answer and *New chat* starts over. It uses a small model unless you
+  choose another in the same menu.
+- **Claude opens in your terminal**, with your question already asked: Claude
+  Code as you installed it, on the login it has. profold connects it the first
+  time.
+
+Codex here gets profold's own tools and nothing else: no shell, no files, none of
+your other MCP servers or settings. It asks you in the window before it writes a
+file, and again before it replaces one.
+
+Asking from the bar opens this window to the one that answers and to no other
+program, whether or not the switch under **Connect** is on: Codex while it
+answers, Claude until you close the window or click *End its access*.
+
+<details>
+<summary>What is kept, and where</summary>
+
+- **Your ChatGPT sign-in**, if you use Codex here: the tokens OpenAI gives
+  profold are in `~/.profold/chatgpt`, in files only your user can read. They go
+  to OpenAI and to the Codex that profold starts, and nowhere else. *Sign out*, in
+  the bar's menu, takes them back at OpenAI and deletes them. profold never sees
+  your password.
+- **What you asked Codex** is kept by Codex in `~/.profold/codex`, apart from
+  your own Codex. *New chat* deletes the chat it leaves.
+- **Your Claude login** is Claude Code's own. profold never asks for it, sees it
+  or keeps it. The same goes for the login in Codex, Claude Desktop or Claude
+  Code when you connect them as below.
+
+</details>
+
+**View › Chat Bar** puts the bar away.
+
+### From Claude or Codex itself
+
+This is the app you already have, on the plan you are signed in with there:
 Claude Code or Claude Desktop with your Claude plan, Codex with your ChatGPT
-plan. There is no API key and there are no API credits to buy, and profold never
-asks for, sees or keeps your login. What it uses counts towards your plan's
-limits.
+plan. profold never asks for, sees or keeps the login you have in them.
 
 Install the app you want and sign in to it as you usually do. Then open
 **Connect** in profold's top bar and click *Connect* beside it, once. The same
@@ -489,8 +536,8 @@ tools:
 Sonnet is enough for this and uses less of your plan than Opus. The server
 carries its own guide, so the model needs to know nothing of profold beforehand.
 
-The switch in the menu stops all of it, and so do `profold mcp off` and `mcp off`
-in the console; nothing listens unless it is on.
+The switch in the menu stops these, and so do `profold mcp off` and `mcp off`
+in the console. Only the chat bar works without it.
 
 <details>
 <summary>What <code>connect</code> does, and other clients</summary>
@@ -697,6 +744,7 @@ cargo test --release readme_gallery -- --ignored
 | [`search.rs`](src/search.rs) | Search by name or gene across the PDB, UniProt and PubChem, and the ranking |
 | [`mcp.rs`](src/mcp.rs), [`link.rs`](src/link.rs), [`ui/remote.rs`](src/ui/remote.rs) | The MCP server, its line to the running window, and what the window does with it |
 | [`connect.rs`](src/connect.rs), [`ui/agents.rs`](src/ui/agents.rs) | Registering it with Claude and Codex, and the Connect menu |
+| [`chat/`](src/chat/), [`ui/chat.rs`](src/ui/chat.rs) | The chat bar: signing in with ChatGPT, the Codex it runs, and Claude in a terminal |
 | [`plugins/simplefold/`](src/plugins/simplefold/) | The folding plugin: jobs, settings, and the SimpleFold subprocess |
 | [`ui/`](src/ui/) | The GPUI views: the tabbed window, and the viewer each tab is |
 
