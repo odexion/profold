@@ -196,13 +196,18 @@ impl gpui::AssetSource for Icons {
         let bytes: &'static [u8] = match path {
             "icons/spin.svg" => include_bytes!("../assets/icons/spin.svg"),
             "icons/rock.svg" => include_bytes!("../assets/icons/rock.svg"),
+            "icons/chatgpt.svg" => include_bytes!("../assets/icons/chatgpt.svg"),
             _ => return Ok(None),
         };
         Ok(Some(std::borrow::Cow::Borrowed(bytes)))
     }
 
     fn list(&self, _: &str) -> gpui::Result<Vec<gpui::SharedString>> {
-        Ok(vec!["icons/spin.svg".into(), "icons/rock.svg".into()])
+        Ok(vec![
+            "icons/spin.svg".into(),
+            "icons/rock.svg".into(),
+            "icons/chatgpt.svg".into(),
+        ])
     }
 }
 

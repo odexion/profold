@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Claude and Codex
+- **A chat bar along the foot of the window** (⌘J): type what you want in plain
+  words and watch the window do it. Codex answers there, on your ChatGPT plan,
+  through *Continue with ChatGPT*; Claude opens in your own terminal, on the
+  login it has, with the question asked.
+- **Codex in the bar gets profold's tools only**: no shell, no files, none of
+  your other servers. It asks in the window before it saves or replaces a file.
+  Asking opens this window to the one that answers and to nothing else.
+- **What is kept**: the ChatGPT sign-in is in `~/.profold/chatgpt`, in files only
+  you can read, until you sign out. profold never sees your password, nor
+  anything of your Claude login.
 - **Claude and Codex can drive profold**, through an MCP server built in. It runs
   console commands and waits for them to finish, reads back what is open as
   data (chains, ligands, binding sites, measurements, overlays, analysis), and
@@ -10,14 +20,14 @@
 - **Connect, in the top bar**, sets up Claude Code, Claude Desktop or Codex at a
   click, shows which are connected, and has the switch that lets them use the
   window. It uses the plan you are already signed in with there: no API key,
-  no credits. `profold mcp connect claude-code`, `claude-desktop` or `codex`
+  no credits, and profold never sees that login. `profold mcp connect claude-code`, `claude-desktop` or `codex`
   does the same from a terminal.
 - **A guide for the model**, served by the server a topic at a time, so that it
   knows the commands and what the numbers mean.
 - **Where an overlay's two structures differ**, as data: the regions that lie
   furthest apart, substitutions, residues without a counterpart, and the whole
   alignment with each pair's distance on request.
-- **Off until you turn it on**, in that menu, with `profold mcp on`, or `mcp on` in
+- **Off to other programs until you turn it on**, in that menu, with `profold mcp on`, or `mcp on` in
   the console. Only programs on your own computer that can read your files can
   reach it, and it never writes over a file unless told to.
 

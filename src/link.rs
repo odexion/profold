@@ -7,6 +7,11 @@
 //! and each window that listens keeps its port and token beside it in a
 //! file only the user can read.
 //!
+//! Beside that, a window can listen for one program it has started itself,
+//! whatever the switch says: the port and token are given to that program
+//! alone, in its environment, and not left where others look for them. What
+//! the chat bar starts reaches its window that way, and nothing else does.
+//!
 //! One connection carries one request, as lines of JSON: the token, then
 //! the request; back come a greeting, any lines of progress, and the answer.
 
@@ -59,7 +64,7 @@ pub fn switch(dir: &Path, on: bool) -> Result<()> {
 
 /// A folder only the user can look into. On Windows, one under the user's
 /// profile already is.
-fn private_dir(dir: &Path) -> Result<()> {
+pub fn private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -70,7 +75,7 @@ fn private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Write a file that only the user can read, whole or not at all.
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
     let part = path.with_extension("part");
     let _ = std::fs::remove_file(&part);
     let mut options = std::fs::OpenOptions::new();
@@ -134,11 +139,19 @@ pub struct Job {
 
 /// What has been asked and not yet taken up, handed from the connections'
 /// threads to the window's.
-#[derive(Default)]
-pub struct Inbox(Mutex<(VecDeque<Job>, Option<Waker>)>);
+pub type Inbox = Queue<Job>;
 
-impl Inbox {
-    fn push(&self, job: Job) {
+/// Things handed from other threads to the window's.
+pub struct Queue<T>(Mutex<(VecDeque<T>, Option<Waker>)>);
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Queue(Mutex::default())
+    }
+}
+
+impl<T> Queue<T> {
+    pub fn push(&self, job: T) {
         let mut inner = self.0.lock().expect("not poisoned");
         inner.0.push_back(job);
         if let Some(w) = inner.1.take() {
@@ -146,7 +159,7 @@ impl Inbox {
         }
     }
 
-    pub async fn next(&self) -> Job {
+    pub async fn next(&self) -> T {
         std::future::poll_fn(|cx| {
             let mut inner = self.0.lock().expect("not poisoned");
             match inner.0.pop_front() {
@@ -163,9 +176,13 @@ impl Inbox {
 
 type Open = Arc<Mutex<HashMap<u64, TcpStream>>>;
 
+/// Where the program a window has started finds that window: `port:token`.
+pub const KEY: &str = "PROFOLD_LINK";
+
 /// A window listening. Dropped, it stops, and hangs up on whoever is on.
 pub struct Listener {
-    file: PathBuf,
+    /// Where its port and token are for others to find, if they are.
+    file: Option<PathBuf>,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     open: Open,
@@ -174,18 +191,32 @@ pub struct Listener {
 impl Listener {
     pub fn start(dir: &Path, inbox: Arc<Inbox>) -> Result<Listener> {
         private_dir(dir)?;
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let addr = socket.local_addr()?;
-        let token = token()?;
+        let (mut listener, token) = Self::open(inbox)?;
         let file = dir.join(format!("{}.json", std::process::id()));
         write_private(
             &file,
-            &json!({ "port": addr.port(), "token": token }).to_string(),
+            &json!({ "port": listener.addr.port(), "token": token }).to_string(),
         )?;
+        listener.file = Some(file);
+        Ok(listener)
+    }
+
+    /// Listen for whoever is given the key that comes back, and nobody else:
+    /// it is not written down, and the switch has no say in it.
+    pub fn private(inbox: Arc<Inbox>) -> Result<(Listener, String)> {
+        let (listener, token) = Self::open(inbox)?;
+        let key = format!("{}:{token}", listener.addr.port());
+        Ok((listener, key))
+    }
+
+    fn open(inbox: Arc<Inbox>) -> Result<(Listener, String)> {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let addr = socket.local_addr()?;
+        let token = token()?;
         let stop = Arc::new(AtomicBool::new(false));
         let open = Open::default();
         std::thread::spawn({
-            let (stop, open) = (stop.clone(), open.clone());
+            let (stop, open, token) = (stop.clone(), open.clone(), token.clone());
             move || {
                 static COUNT: AtomicU64 = AtomicU64::new(0);
                 for stream in socket.incoming() {
@@ -210,19 +241,22 @@ impl Listener {
                 }
             }
         });
-        Ok(Listener {
-            file,
+        let listener = Listener {
+            file: None,
             addr,
             stop,
             open,
-        })
+        };
+        Ok((listener, token))
     }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = std::fs::remove_file(&self.file);
+        if let Some(file) = &self.file {
+            let _ = std::fs::remove_file(file);
+        }
         for stream in self.open.lock().expect("not poisoned").values() {
             let _ = stream.shutdown(Shutdown::Both);
         }
@@ -395,6 +429,14 @@ pub fn connect(dir: &Path, last: Option<&Path>) -> Option<Line> {
     })
 }
 
+/// Reach the window whose key this is, or no window.
+pub fn reach(key: &str) -> Option<Line> {
+    let (port, token) = key.split_once(':')?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse().ok()?));
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+    Line::greet(stream, token, PathBuf::new()).ok()
+}
+
 impl Line {
     fn greet(mut stream: TcpStream, token: &str, window: PathBuf) -> Result<Line> {
         stream.set_nodelay(true)?;
@@ -473,6 +515,23 @@ pub mod tests {
         let file = windows(dir).pop().expect("a window is listening");
         let v = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         (file, v)
+    }
+
+    #[test]
+    fn a_private_line_is_for_its_key_alone_and_ends_with_it() {
+        let dir = Scratch::new();
+        let inbox = Arc::new(Inbox::default());
+        echo(inbox.clone());
+        let (listener, key) = Listener::private(inbox).unwrap();
+        // Nothing for other programs to find it by, and no switch turned.
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+        let said = reach(&key).unwrap().ask(&json!("hello"), |_| {}).unwrap();
+        assert_eq!(said["heard"], "hello");
+        let port = key.split(':').next().unwrap();
+        assert!(reach(&format!("{port}:{}", "0".repeat(64))).is_none());
+        assert!(reach("nonsense").is_none());
+        drop(listener);
+        assert!(reach(&key).is_none());
     }
 
     #[test]

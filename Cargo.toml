@@ -29,6 +29,8 @@ ab_glyph = "0.2.32"
 # The token and the pictures of the MCP link; both are in the tree already.
 getrandom = "0.3"
 base64 = "0.22"
+# Checks who signed a ChatGPT sign-in; what HTTPS uses already.
+ring = "0.17"
 
 [features]
 default = ["simplefold"]

@@ -4798,6 +4798,7 @@ impl Viewer {
                     ("⇧⌘D", "Toggle light or dark theme"),
                     ("⇧⌘L", "Panel beside or under the view"),
                     ("⌘K", "The console"),
+                    ("⌘J", "The chat bar"),
                     ("⌘Z  ⇧⌘Z", "Undo, redo"),
                     ("⌘/", "Show keyboard shortcuts"),
                 ],
