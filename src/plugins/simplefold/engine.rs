@@ -31,6 +31,11 @@ pub fn model_label(name: &str) -> &str {
 /// or later; 3.11 is the oldest whose SciPy wheels load on current macOS.
 const PYTHON: &str = "3.11";
 
+/// The branch of `apple/ml-simplefold` profold drives. `main` has been
+/// SimpleFold2 since December 2026: another package, command and set of
+/// weights, and it refuses this Python.
+const BRANCH: &str = "simplefold1";
+
 pub struct Engine {
     pub root: PathBuf,
 }
@@ -88,6 +93,15 @@ impl Engine {
 
     pub fn repo(&self) -> PathBuf {
         self.root.join("ml-simplefold")
+    }
+    /// The script every fold runs through, which SimpleFold2 does not have.
+    fn inference(&self) -> PathBuf {
+        self.repo().join("src/simplefold/inference.py")
+    }
+    /// Whether the clone is there and is the SimpleFold profold drives. An
+    /// install that failed on SimpleFold2 left a clone of that behind.
+    fn repo_is_current(&self) -> bool {
+        self.repo().join("pyproject.toml").exists() && self.inference().exists()
     }
     pub fn venv(&self) -> PathBuf {
         self.root.join("venv")
@@ -211,7 +225,7 @@ impl Engine {
             which("uv").ok_or_else(|| anyhow!("`uv` was not found. {UV_HINT}, then try again."))?;
         let git = which("git").ok_or_else(|| anyhow!("`git` was not found."))?;
 
-        if !self.repo().join("pyproject.toml").exists() {
+        if !self.repo_is_current() {
             let _ = std::fs::remove_dir_all(self.repo());
             stage(tx, "Cloning apple/ml-simplefold…");
             run(
@@ -220,6 +234,8 @@ impl Engine {
                     "clone",
                     "--depth",
                     "1",
+                    "--branch",
+                    BRANCH,
                     "https://github.com/apple/ml-simplefold.git",
                     &self.repo().to_string_lossy(),
                 ],
@@ -444,7 +460,7 @@ impl Engine {
             "        del mlx_state_dict\n",
         );
 
-        let path = self.repo().join("src/simplefold/inference.py");
+        let path = self.inference();
         let Ok(source) = std::fs::read_to_string(&path) else {
             return;
         };
@@ -835,6 +851,52 @@ mod tests {
         assert_eq!(download_size(curl).as_deref(), Some("400M"));
         let fold = " 30%|###       | 60/200 [00:07<00:16,  8.43it/s]";
         assert_eq!(download_size(fold), None);
+    }
+
+    #[test]
+    fn a_clone_of_simplefold2_is_not_reused() {
+        let root = std::env::temp_dir().join(format!("profold-clone-{}", std::process::id()));
+        let engine = Engine { root: root.clone() };
+        assert!(!engine.repo_is_current());
+        std::fs::create_dir_all(engine.repo().join("simplefold2")).unwrap();
+        std::fs::write(engine.repo().join("pyproject.toml"), "").unwrap();
+        assert!(!engine.repo_is_current());
+        std::fs::create_dir_all(engine.inference().parent().unwrap()).unwrap();
+        std::fs::write(engine.inference(), "").unwrap();
+        assert!(engine.repo_is_current());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The real install, from the network, without the weights:
+    /// `PROFOLD_INSTALL_ROOT=<empty dir> cargo test installs_from_scratch -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn installs_from_scratch() {
+        let root = PathBuf::from(std::env::var("PROFOLD_INSTALL_ROOT").unwrap());
+        let engine = Engine { root };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let log = std::thread::spawn(move || {
+            for event in rx {
+                if let Event::Stage(line) | Event::Log(line) = event {
+                    println!("{line}");
+                }
+            }
+        });
+        let done = engine.install(&tx);
+        drop(tx);
+        log.join().unwrap();
+        done.unwrap();
+        assert!(engine.is_installed());
+        let ran = Command::new(engine.cli()).arg("--help").output().unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        if engine.backend() == "mlx" {
+            let script = std::fs::read_to_string(engine.inference()).unwrap();
+            assert!(script.contains("# profold: one tensor at a time"));
+        }
     }
 
     /// A closed tab drops its end of the channel; the job's subprocess must
