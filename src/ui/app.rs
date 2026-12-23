@@ -51,7 +51,10 @@ use crate::ui::viewer;
 #[cfg(feature = "simplefold")]
 use crate::plugins::simplefold::{self, SimpleFold};
 
-const PANEL_WIDTH: f32 = 372.0;
+const PANEL_WIDTH: f32 = 320.0;
+
+/// A slider with its figure, in the table of atoms.
+const KNOB: f32 = 76.0;
 const TOOLBAR: f32 = 36.0;
 /// How long typing must pause before a search goes out.
 const SEARCH_DELAY: Duration = Duration::from_millis(320);
@@ -566,6 +569,9 @@ pub struct Viewer {
     pub(super) overlay_chains: [Option<String>; 2],
     /// Whether the residues paired are listed in the panel.
     alignment_open: bool,
+    /// The parts of the panel opened or closed by hand; the others are as
+    /// they come.
+    folds: std::collections::HashMap<Part, bool>,
     show_reference: bool,
     show_prediction: bool,
     scene: Arc<Scene>,
@@ -893,6 +899,7 @@ impl Viewer {
             overlay_by: align::Method::default(),
             overlay_chains: [None, None],
             alignment_open: false,
+            folds: Default::default(),
             show_reference: true,
             show_prediction: true,
             scene: Arc::new(Scene::default()),
@@ -3325,47 +3332,19 @@ impl Viewer {
             return None;
         }
         let row = |caption: String, open: bool, cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .py(px(8.))
-                .border_b_1()
-                .border_color(theme::border())
-                .child(key("trajectory analysis"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(9.5))
-                                .text_color(theme::faint())
-                                .child(caption),
-                        )
-                        .child(
-                            div()
-                                .id("open-analysis")
-                                .debug_selector(|| "open-analysis".into())
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(px(4.))
-                                .text_size(px(10.))
-                                .cursor_pointer()
-                                .text_color(theme::muted())
-                                .hover(|s| s.bg(theme::sunken()).text_color(theme::text()))
-                                .child(if open { "Hide" } else { "Show" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.analysis_open = !this.analysis_open;
-                                    cx.notify();
-                                })),
-                        ),
-                )
+            self.fold_row(
+                "open-analysis",
+                "Trajectory analysis",
+                Some(caption),
+                None,
+                open,
+                cx,
+                |this| this.analysis_open = !this.analysis_open,
+            )
         };
         if !self.analysis_open {
-            return Some(row(String::new(), false, cx).into_any_element());
+            let frames = format!("{} frames", thousands(structure.frame_count()));
+            return Some(row(frames, false, cx));
         }
         let frames = structure.frame_count();
         let atoms = self.analysis_atoms(structure);
@@ -3872,9 +3851,7 @@ impl Viewer {
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .py(px(6.))
-                .border_b_1()
-                .border_color(theme::border())
+                .ml(px(-7.))
                 .child(chip("pbc-wrap", "Wrap", "Put every atom back inside the cell", Periodic::Wrap))
                 .child(chip("pbc-whole", "Whole", "Mend molecules cut by the cell's walls", Periodic::Whole))
                 .when(structure.frame_count() > 1, |d| {
@@ -5520,13 +5497,6 @@ fn residue_letter(r: &crate::protein::Residue) -> char {
     crate::protein::residue_code(r)
 }
 
-/// Residues per block of the sequence, each block numbered.
-const SEQUENCE_BLOCK: usize = 10;
-
-fn rule() -> impl IntoElement {
-    div().h(px(1.)).w_full().bg(theme::border())
-}
-
 /// gpui has no letter spacing, so the small capitals are spaced by hand.
 fn spaced(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 2);
@@ -5565,6 +5535,69 @@ fn spec(field: &str, value: String, mono: bool) -> impl IntoElement {
                 .text_size(px(11.5))
                 .text_color(theme::ink())
                 .child(value),
+        )
+}
+
+/// Residues per block of the sequence, each block numbered.
+const SEQUENCE_BLOCK: usize = 10;
+
+/// The parts of the panel under the card, each a row that opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Part {
+    About,
+    Ligands,
+    Selections,
+    Atoms,
+    Cell,
+    Sequence,
+}
+
+impl Part {
+    fn id(self) -> &'static str {
+        match self {
+            Part::About => "part-about",
+            Part::Ligands => "part-ligands",
+            Part::Selections => "part-selections",
+            Part::Atoms => "part-atoms",
+            Part::Cell => "part-cell",
+            Part::Sequence => "part-sequence",
+        }
+    }
+}
+
+/// The card at the head of the panel: what is open, at a glance.
+fn card() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .p(px(12.))
+        .rounded(px(10.))
+        .bg(theme::paper())
+        .border_1()
+        .border_color(theme::border())
+}
+
+/// A figure on the card over what it counts.
+fn tile(value: String, label: &'static str) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(7.))
+        .bg(theme::sunken())
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::ink())
+                .child(value),
+        )
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(theme::muted())
+                .child(label),
         )
 }
 
@@ -6161,7 +6194,22 @@ impl Viewer {
                 .gap(px(8.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
-        let bar = || row().absolute().left(px(16.)).right(px(16.));
+        // The row along the top with an overlay's bar under it, which so
+        // keeps clear of it however many lines it wraps onto.
+        let comparison = self.comparison(cx);
+        let above = move |head: gpui::Div| {
+            div()
+                .absolute()
+                .top(px(12.))
+                .left(px(16.))
+                .right(px(16.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
+                .child(head.w_full())
+                .children(comparison)
+        };
         // The row along the foot with the orientation axes over it at the
         // right, which so keep clear of it however many lines it wraps onto.
         let axes = self.axes(cx);
@@ -6243,9 +6291,8 @@ impl Viewer {
                     .into_any_element()
                 })
                 .collect();
-            let top = bar()
+            let top = row()
                 .debug_selector(|| "top-controls".into())
-                .top(px(12.))
                 .child(self.choice(Dropdown::Repr, "repr-menu", repr.label(), false, reprs, cx))
                 .child(self.choice(
                     Dropdown::Style,
@@ -6280,14 +6327,16 @@ impl Viewer {
                     colourings,
                     cx,
                 ));
-            return vec![top.into_any_element(), below(bottom).into_any_element()];
+            return vec![
+                above(top).into_any_element(),
+                below(bottom).into_any_element(),
+            ];
         }
 
         // Up top, how it is drawn; at the foot, what it is coloured by
         // beside the palette it is coloured from.
-        let top = bar()
+        let top = row()
             .debug_selector(|| "top-controls".into())
-            .top(px(12.))
             .child(group(
                 Repr::ALL
                     .iter()
@@ -6361,7 +6410,10 @@ impl Viewer {
                     .collect(),
             ));
 
-        vec![top.into_any_element(), below(bottom).into_any_element()]
+        vec![
+            above(top).into_any_element(),
+            below(bottom).into_any_element(),
+        ]
     }
 
     /// A choice made from a menu: a button naming what is chosen, the size
@@ -6896,48 +6948,35 @@ impl Viewer {
             .child(transparent)
     }
 
-    /// The logo and what the tab is for, at the head of the panel.
+    /// The logo and the name, small, at the head of the panel.
     fn masthead(&self) -> impl IntoElement {
-        // Each name at the size that spans the panel beside the logo.
-        let (name, size, purpose) = match self.mode {
-            Mode::View => ("profold", 66., "Proteins, molecules and crystals"),
-            Mode::Fold => (
-                "Fold a protein",
-                34.,
-                "Structure prediction with Apple's SimpleFold",
-            ),
+        let (name, credit) = match self.mode {
+            Mode::View => ("profold", None),
+            Mode::Fold => ("Fold a protein", Some("Apple's SimpleFold")),
         };
         div()
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(7.))
             .px(px(20.))
-            .child(gpui::img(self.mark.clone()).size(px(88.)).flex_none())
+            .child(gpui::img(self.mark.clone()).size(px(26.)).flex_none())
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .font_family(theme::ROUNDED)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_size(px(size))
-                            .line_height(px(size + 2.))
-                            .whitespace_nowrap()
-                            .text_color(theme::ink())
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::text())
-                            .child(purpose),
-                    ),
+                    .font_family(theme::ROUNDED)
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_size(px(20.))
+                    .line_height(px(26.))
+                    .whitespace_nowrap()
+                    .text_color(theme::ink())
+                    .child(name),
             )
+            .children(credit.map(|credit| {
+                div()
+                    .pt(px(3.))
+                    .text_size(px(10.5))
+                    .text_color(theme::muted())
+                    .child(credit)
+            }))
     }
 
     fn search(&self, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7024,9 +7063,7 @@ impl Viewer {
         let choosing = self.dropdown && !self.hits.is_empty();
         let status = match &detected {
             Input::Empty if folding => Some(hint("A sequence, PDB ID or UniProt accession".into())),
-            Input::Empty => Some(hint(
-                "Names, genes, PDB and UniProt IDs, CIDs, sequences or files".into(),
-            )),
+            Input::Empty => Some(hint("Names, genes, IDs, sequences or files".into())),
             Input::Query(_) if folding => Some(hint("Not a sequence, PDB ID or accession".into())),
             Input::Query(_) if choosing => {
                 Some(hint("↑↓ to choose · ↵ to open · esc to close".into()))
@@ -7343,15 +7380,13 @@ impl Viewer {
 
     /// Left panel: only what went wrong. The running log belongs to the
     /// working panel, which is where you look while a job is going.
-    fn status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let _ = cx;
-        div().px(px(20.)).when_some(self.error.clone(), |d, err| {
-            d.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme::danger())
-                    .child(err),
-            )
+    fn status(&self) -> Option<impl IntoElement> {
+        self.error.clone().map(|err| {
+            div()
+                .px(px(20.))
+                .text_size(px(11.))
+                .text_color(theme::danger())
+                .child(err)
         })
     }
 
@@ -7543,91 +7578,108 @@ impl Viewer {
     }
 
     /// The comparison sits over the viewport rather than in the sidebar: it
-    /// describes what is on screen, and both halves can be switched off there.
+    /// describes what is on screen, and both halves can be switched off
+    /// there. One bar, made as those over it are: the pair, how well they
+    /// fit, and a way out.
     fn comparison(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let bar = div()
+            .debug_selector(|| "comparison".into())
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .items_center()
+            .max_w_full()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .shadow_sm()
+            .text_size(px(11.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let waiting = |text: String| {
+            div()
+                .px(px(9.))
+                .py(px(3.))
+                .text_color(theme::muted())
+                .child(text)
+        };
         let Some((rmsd, matched)) = self.fit else {
             // The first overlay, on its way.
             return self.aligning.is_some().then(|| {
-                div()
-                    .absolute()
-                    .top(px(56.))
-                    .left(px(20.))
-                    .text_size(px(11.))
-                    .text_color(theme::muted())
-                    .child(format!("Aligning by {}…", self.overlay_by.label()))
+                bar.child(waiting(format!("Aligning by {}…", self.overlay_by.label())))
                     .into_any_element()
             });
         };
         let reference = self.structure.as_ref()?;
         let prediction = self.compare.as_ref()?;
 
-        let row = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .p(px(3.))
-                    .rounded(px(8.))
-                    .bg(theme::surface())
-                    .border_1()
-                    .border_color(theme::border())
-                    .shadow_sm()
-                    .child(self.pair_pill(0, reference.id.to_uppercase(), cx))
-                    .child(self.pair_pill(
-                        1,
-                        format!("{} {}", prediction.source.label(), prediction.id),
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .font_family(theme::MONO)
-                            .text_size(px(13.))
-                            .text_color(theme::ink())
-                            .child(format!("{rmsd:.2} Å")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(theme::muted())
-                            .child(format!("Cα RMSD · {matched} residues")),
-                    ),
-            )
-            .child(
-                div()
-                    .id("comparison-close")
-                    .debug_selector(|| "comparison-close".into())
-                    .px(px(5.))
-                    .rounded(px(4.))
-                    .text_size(px(12.))
-                    .text_color(theme::faint())
-                    .cursor_pointer()
-                    .hover(|d| d.bg(theme::sunken()).text_color(theme::ink()))
-                    .child("×")
-                    .tooltip(|_, cx| cx.new(|_| Tip("Show the reference only".into())).into())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| this.remove_overlay(cx))),
-            );
-        Some(
+        // A model of the structure itself goes by the same name, so it is
+        // told apart by where it came from.
+        let names = [reference, prediction].map(|s| clip(&s.id.to_uppercase(), 16));
+        let other = if names[0] == names[1] {
+            format!("{} {}", prediction.source.label(), names[1])
+        } else {
+            names[1].clone()
+        };
+        let score = if self.aligning.is_some() {
+            waiting("Aligning…".into()).into_any_element()
+        } else {
+            // The RMSD is of the residues kept, which can be fewer than
+            // were paired.
+            let over = match self.alignment.as_ref().map(|fit| fit.aligned) {
+                Some(paired) if paired > matched => {
+                    format!("{} of {}", thousands(matched), thousands(paired))
+                }
+                _ => thousands(matched),
+            };
             div()
-                .absolute()
-                // Under the representation and colouring bar.
-                .top(px(56.))
-                .left(px(20.))
+                .id("comparison-score")
                 .flex()
-                .flex_col()
+                .items_center()
                 .gap(px(6.))
-                .child(row)
-                .children(self.alignment_line())
+                .px(px(9.))
+                .py(px(3.))
+                .child(div().text_color(theme::ink()).child(format!("{rmsd:.2} Å")))
+                .child(
+                    div()
+                        .text_color(theme::muted())
+                        .child(format!("Cα RMSD · {over} residues")),
+                )
+                .when_some(self.alignment_line(), |d, line| {
+                    d.tooltip(move |_, cx| cx.new(|_| Tip(line.clone())).into())
+                })
+                .into_any_element()
+        };
+        let divider = || {
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(14.))
+                .mx(px(3.))
+                .bg(theme::border())
+        };
+        Some(
+            bar.child(self.pair_pill(0, names[0].clone(), cx))
+                .child(self.pair_pill(1, other, cx))
+                .child(divider())
+                .child(score)
+                .child(divider())
+                .child(
+                    div()
+                        .id("comparison-close")
+                        .debug_selector(|| "comparison-close".into())
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .text_color(theme::muted())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(theme::sunken()).text_color(theme::ink()))
+                        .child("×")
+                        .tooltip(|_, cx| cx.new(|_| Tip("Remove the overlay".into())).into())
+                        .on_click(cx.listener(|this, _, _, cx| this.remove_overlay(cx))),
+                )
                 .into_any_element(),
         )
     }
@@ -7641,7 +7693,7 @@ impl Viewer {
             .flex()
             .items_center()
             .rounded(px(5.))
-            .when(on, |d| d.bg(theme::sunken()))
+            .hover(|d| d.bg(theme::sunken()))
             .child(self.pair_dot(which, PairAt::View, on, cx))
             .child(
                 div()
@@ -7733,15 +7785,13 @@ impl Viewer {
             })
     }
 
-    /// How the overlay was aligned, in a line under its pills. The panel
+    /// How the overlay was aligned, for the hint over its score. The panel
     /// says the rest, and changes it.
-    fn alignment_line(&self) -> Option<impl IntoElement> {
+    fn alignment_line(&self) -> Option<SharedString> {
         let fit = self.alignment.as_ref()?;
         let (reference, mobile) = (self.structure.as_ref()?, self.compare.as_ref()?);
         let (over, under) = paired_chains(reference, mobile, &fit.chains);
-        let text = if self.aligning.is_some() {
-            "Aligning…".to_string()
-        } else {
+        Some(
             format!(
                 "By {} · {} {} on {} {}",
                 fit.options.method.label(),
@@ -7750,13 +7800,7 @@ impl Viewer {
                 clip(&reference.id.to_uppercase(), 20),
                 chain_words(&under)
             )
-        };
-        Some(
-            div()
-                .pl(px(5.))
-                .text_size(px(10.))
-                .text_color(theme::muted())
-                .child(text),
+            .into(),
         )
     }
 
@@ -7996,7 +8040,8 @@ impl Viewer {
                 .debug_selector(|| "overlay-section".into())
                 .flex()
                 .flex_col()
-                .pt(px(15.))
+                // Its last row brings its own room.
+                .mb(px(-6.))
                 .child(
                     div()
                         .flex()
@@ -8458,8 +8503,86 @@ impl Viewer {
         )
     }
 
-    /// A plot's row in the facts table: its name, what the pointer is over
-    /// while it is open, and a button that opens or closes it.
+    /// A row of the panel that opens and closes what is under it: its name,
+    /// a word on what is in it, and which way it is.
+    fn fold_row(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        note: Option<String>,
+        extra: Option<gpui::AnyElement>,
+        open: bool,
+        cx: &mut Context<Self>,
+        toggle: impl Fn(&mut Self) + 'static,
+    ) -> gpui::AnyElement {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .py(px(9.))
+            .border_t_1()
+            .border_color(theme::border())
+            .cursor_pointer()
+            .text_color(theme::text())
+            .hover(|s| s.text_color(theme::ink()))
+            .child(div().flex_none().text_size(px(11.5)).child(label.into()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_end()
+                    .text_size(px(10.5))
+                    .text_color(theme::muted())
+                    .children(note),
+            )
+            .children(extra)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(10.))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .line_height(px(13.))
+                    .text_color(theme::muted())
+                    .child(if open { "−" } else { "+" }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                toggle(this);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// A part of the panel under its row. `open` is how it comes, until it
+    /// is opened or closed by hand; what is in it is made only when it shows.
+    fn fold<E: IntoElement>(
+        &self,
+        part: Part,
+        label: impl Into<SharedString>,
+        note: Option<String>,
+        extra: Option<gpui::AnyElement>,
+        open: bool,
+        cx: &mut Context<Self>,
+        body: impl FnOnce(&mut Context<Self>) -> E,
+    ) -> gpui::AnyElement {
+        let open = self.folds.get(&part).copied().unwrap_or(open);
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                self.fold_row(part.id(), label, note, extra, open, cx, move |this| {
+                    this.folds.insert(part, !open);
+                }),
+            )
+            .when(open, |d| d.child(div().pb(px(12.)).child(body(cx))))
+            .into_any_element()
+    }
+
+    /// A plot's row: its name, what the pointer is over while it is open.
     fn plot_row(
         &self,
         label: &'static str,
@@ -8468,53 +8591,20 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let rama = label == "ramachandran";
-        let id = if rama {
-            "open-ramachandran"
+        let (id, label) = if rama {
+            ("open-ramachandran", "Ramachandran plot")
         } else {
-            "open-pae"
+            ("open-pae", "Predicted aligned error")
         };
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(theme::border())
-            .child(key(label))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .children(
-                        caption
-                            .map(|c| div().text_size(px(9.5)).text_color(theme::faint()).child(c)),
-                    )
-                    .child(
-                        div()
-                            .id(id)
-                            .debug_selector(move || id.into())
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .text_size(px(10.))
-                            .cursor_pointer()
-                            .text_color(theme::muted())
-                            .hover(|s| s.bg(theme::sunken()).text_color(theme::text()))
-                            .child(if open { "Hide" } else { "Show" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if rama {
-                                    this.rama_open = !this.rama_open;
-                                    this.rama_hover = None;
-                                } else {
-                                    this.pae_open = !this.pae_open;
-                                    this.pae_hover = None;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
+        self.fold_row(id, label, caption, None, open, cx, move |this| {
+            if rama {
+                this.rama_open = !this.rama_open;
+                this.rama_hover = None;
+            } else {
+                this.pae_open = !this.pae_open;
+                this.pae_hover = None;
+            }
+        })
     }
 
     /// The selections: a field to type one in, and a row for each made, with
@@ -8641,11 +8731,9 @@ impl Viewer {
                 )
         });
         div()
-            .pt(px(14.))
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(key("selections"))
             .child(
                 div()
                     .id("select-field")
@@ -8875,7 +8963,7 @@ impl Viewer {
         )
     }
 
-    /// One row per chain, in the colour that chain is painted. The dots go
+    /// The chains, two to a line, in the colour each is painted. The dots go
     /// hollow when the model is coloured by something other than chain, so the
     /// key never claims a colour the viewport is not using. A dot opens a
     /// picker for that chain's colour.
@@ -8890,11 +8978,31 @@ impl Viewer {
         let rest = total - shown;
         let changed = structure.chains.iter().any(|c| c.color.is_some());
 
-        div()
-            .pt(px(14.))
+        let title = |i: usize, id: &str| match id.trim() {
+            "" => format!("Chain {}", i + 1),
+            id => format!("Chain {id}"),
+        };
+        // The picker hangs from the whole block: from a chain at the right
+        // it would run off the panel.
+        let picker = match self.picking {
+            Some(Pick::Chain(i)) => structure.chains.get(i).map(|chain| {
+                deferred(self.color_picker(
+                    Pick::Chain(i),
+                    title(i, &chain.id),
+                    palette.chain(i),
+                    chain.color,
+                    cx,
+                ))
+                .with_priority(3)
+            }),
+            _ => None,
+        };
+
+        let chains = div()
+            .relative()
             .flex()
-            .flex_col()
-            .gap(px(5.))
+            .flex_wrap()
+            .gap_y(px(4.))
             .children(
                 structure
                     .chains
@@ -8902,18 +9010,13 @@ impl Viewer {
                     .take(shown)
                     .enumerate()
                     .map(|(i, chain)| {
-                        let name = if chain.id.trim().is_empty() {
-                            format!("Chain {}", i + 1)
-                        } else {
-                            format!("Chain {}", chain.id)
-                        };
+                        let name = title(i, &chain.id);
                         let picking = self.picking == Some(Pick::Chain(i));
-                        let default = palette.chain(i);
                         div()
-                            .relative()
+                            .w(gpui::relative(0.5))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
                             .child(
                                 div()
                                     .id(("chain-dot", i))
@@ -8953,10 +9056,10 @@ impl Viewer {
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.))
                                     .text_color(theme::text())
-                                    .child(name.clone()),
+                                    .whitespace_nowrap()
+                                    .child(clip(&name, 12)),
                             )
                             .child(
                                 div()
@@ -8979,24 +9082,19 @@ impl Viewer {
                             .when(chain.color.is_some(), |d| {
                                 d.child(self.unpick(i, Pick::Chain(i), cx))
                             })
-                            .when(picking, |d| {
-                                d.child(
-                                    deferred(self.color_picker(
-                                        Pick::Chain(i),
-                                        name,
-                                        default,
-                                        chain.color,
-                                        cx,
-                                    ))
-                                    .with_priority(3),
-                                )
-                            })
                     }),
             )
+            .children(picker);
+        div()
+            .pt(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(chains)
             .when(rest > 0 || changed, |d| {
                 d.child(
                     div()
-                        .pl(px(21.))
+                        .pl(px(19.))
                         .flex()
                         .items_center()
                         .text_size(px(10.5))
@@ -9051,11 +9149,9 @@ impl Viewer {
             })
             .collect();
         div()
-            .when(!ligands.is_empty(), |d| d.pt(px(14.)))
             .flex()
             .flex_col()
             .gap(px(5.))
-            .when(!ligands.is_empty(), |d| d.child(key("ligands")))
             .children(ligands.into_iter().enumerate().map(|(i, (name, n))| {
                 let paint = structure.ligand_paint.get(&name).copied();
                 let carbonless = carbonless[i];
@@ -9278,9 +9374,9 @@ impl Viewer {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().flex_1().child(key("atoms")))
-            .child(div().w(px(96.)).child(key("size")))
-            .child(div().w(px(96.)).child(key("opacity")))
+            .child(div().flex_1())
+            .child(div().w(px(KNOB)).child(key("size")))
+            .child(div().w(px(KNOB)).child(key("opacity")))
             .child(
                 div()
                     .id("reset-looks")
@@ -9423,7 +9519,7 @@ impl Viewer {
                             })
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(KNOB))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
@@ -9438,7 +9534,7 @@ impl Viewer {
                             )
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(KNOB))
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
@@ -10016,20 +10112,33 @@ impl Viewer {
                 }),
             )
     }
+    /// Under the name on the card: what it goes by and how it was come by,
+    /// and the way to where it came from: the entry's page in its database,
+    /// or the file in its folder.
+    fn origin_line(&self, structure: &Structure, name: &str) -> impl IntoElement {
+        let id = structure.id.to_uppercase();
+        // A file says what format it was; a download, whether it was
+        // measured or predicted.
+        let kind = match structure.format {
+            Some(format) if structure.source.is_local() || !structure.has_polymer() => format,
+            _ => structure.source.kind(),
+        };
+        let mut said = Vec::new();
+        if !id.eq_ignore_ascii_case(name) {
+            said.push(clip(&id, 20));
+        }
+        let mut letters = kind.chars();
+        said.extend(
+            letters
+                .next()
+                .map(|c| c.to_uppercase().chain(letters).collect()),
+        );
 
-    /// The info panel for anything that is not a protein: a molecule, a
-    /// crystal, a simulation box. Atoms, bonds, the cell and the frames are
-    /// what there is to say.
-    /// Where what is shown came from, as a quiet line under the table:
-    /// the entry's page in its database, or the file in its folder.
-    fn source_line(&self, structure: &Structure) -> Option<gpui::AnyElement> {
-        let (text, go): (String, Box<dyn Fn(&mut App)>) = match structure.page() {
-            Some(url) => (
-                format!("View on {}", structure.source.label()),
-                Box::new(move |cx| cx.open_url(&url)),
-            ),
-            None if structure.source == Source::File => {
-                let path = PathBuf::from(self.origin.as_deref()?);
+        let source = structure.source.label();
+        let link: Option<(String, Box<dyn Fn(&mut App)>)> = match structure.page() {
+            Some(url) => Some((format!("{source} ↗"), Box::new(move |cx| cx.open_url(&url)))),
+            None if structure.source == Source::File => self.origin.as_deref().map(|origin| {
+                let path = PathBuf::from(origin);
                 let place = if cfg!(target_os = "macos") {
                     "Show in Finder"
                 } else if cfg!(target_os = "windows") {
@@ -10037,26 +10146,100 @@ impl Viewer {
                 } else {
                     "Show in folder"
                 };
-                (place.to_string(), Box::new(move |cx| cx.reveal_path(&path)))
-            }
-            None => return None,
+                let go: Box<dyn Fn(&mut App)> = Box::new(move |cx| cx.reveal_path(&path));
+                (place.to_string(), go)
+            }),
+            None => None,
         };
+        if link.is_none() {
+            said.push(source.to_string());
+        }
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(px(10.5))
+            .text_color(theme::muted())
+            .child(said.join(" · "))
+            .children(link.map(|(text, go)| {
+                div()
+                    .id("source-link")
+                    .debug_selector(|| "source-link".into())
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme::ink()))
+                    .child(text)
+                    .on_click(move |_, _, cx| go(cx))
+            }))
+    }
+
+    /// The head of the card: the name, where it is from, and the sentence
+    /// it was deposited under.
+    fn card_head(&self, structure: &Structure, name: String, blurb: Option<String>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(20.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .overflow_hidden()
+                    .child(name.clone()),
+            )
+            .child(self.origin_line(structure, &name))
+            .children(blurb.map(|blurb| {
+                div()
+                    .pt(px(4.))
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(theme::muted())
+                    .child(blurb)
+            }))
+    }
+
+    /// The table of atoms under its row.
+    fn atoms_part(
+        &self,
+        structure: &Structure,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let note = Some(thousands(structure.atoms.len()));
+        self.fold(Part::Atoms, "Atoms", note, None, open, cx, |cx| {
+            self.species_table(structure, cx)
+        })
+    }
+
+    /// The selections under their row, which comes open once there are any.
+    fn selections_part(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let n = self.layers.len();
+        let note = Some(if n == 0 { "None".into() } else { n.to_string() });
+        self.fold(
+            Part::Selections,
+            "Selections",
+            note,
+            None,
+            n > 0,
+            cx,
+            |cx| self.layer_list(cx),
+        )
+    }
+
+    /// The cell under its row, with what can be done about its walls.
+    fn cell_part(&self, structure: &Structure, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let [a, b, c] = structure.cell?.lengths();
+        let size = format!("{a:.2} × {b:.2} × {c:.2} Å");
+        if !periodic(structure) {
+            return Some(spec("cell", size, false).into_any_element());
+        }
         Some(
-            div()
-                .pt(px(14.))
-                .flex()
-                .child(
-                    div()
-                        .id("source-link")
-                        .debug_selector(|| "source-link".into())
-                        .text_size(px(10.5))
-                        .text_color(theme::faint())
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(theme::text()))
-                        .child(text)
-                        .on_click(move |_, _, cx| go(cx)),
-                )
-                .into_any_element(),
+            self.fold(Part::Cell, "Cell", Some(size), None, true, cx, |cx| {
+                div().children(self.periodic_tools(structure, cx))
+            }),
         )
     }
 
@@ -10099,86 +10282,48 @@ impl Viewer {
             })
             .filter(|f| f.chars().count() <= 30);
         let mass = structure.atomic_mass();
-        let category = match structure.format {
-            Some(format) => format!("{} / {}", structure.source.label(), format),
-            None => structure.source.label().to_string(),
-        };
+        let molecules = structure.residues.len();
+        // Its formula and what it weighs, in a line under the counts.
+        let made_of: Vec<String> = formula
+            .into_iter()
+            .chain((mass > 0.0 && mass < 1.0e6).then(|| format!("{mass:.2} g/mol")))
+            .collect();
 
-        let head = div()
-            .flex()
-            .flex_col()
+        let head = card()
+            .child(self.card_head(structure, name, blurb))
             .child(
                 div()
-                    .pt(px(15.))
-                    .pb(px(7.))
-                    .text_size(px(9.))
-                    .text_color(theme::faint())
-                    .child(spaced(&category.to_uppercase())),
+                    .pt(px(10.))
+                    .flex()
+                    .gap(px(6.))
+                    .child(tile(thousands(structure.atoms.len()), "atoms"))
+                    .child(tile(thousands(structure.bonds.len()), "bonds"))
+                    .when(molecules > 1, |d| {
+                        d.child(tile(thousands(molecules), "molecules"))
+                    }),
             )
-            .child(
-                div()
-                    .font_family(theme::SERIF)
-                    .text_size(px(27.))
-                    .line_height(px(31.))
-                    .text_color(theme::ink())
-                    .overflow_hidden()
-                    .child(name),
-            )
-            .when_some(blurb, |d, blurb| {
+            .when(!made_of.is_empty(), |d| {
                 d.child(
                     div()
-                        .pt(px(10.))
-                        .text_size(px(11.5))
-                        .line_height(px(18.))
+                        .pt(px(9.))
+                        .text_size(px(11.))
                         .text_color(theme::text())
-                        .child(blurb),
+                        .child(made_of.join("  ·  ")),
                 )
             })
             .children(self.colour_key(structure, cx))
             .children(self.volume_tools(structure, cx));
-        let atoms = self.species_table(structure, cx);
-        let facts = div()
+        // A molecule has little else to it, so its atoms come open.
+        let parts = div()
+            .pt(px(10.))
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .pt(px(16.))
-                    .flex()
-                    .flex_col()
-                    .when_some(formula, |d, f| d.child(spec("formula", f, false)))
-                    .child(spec("atoms", thousands(structure.atoms.len()), false))
-                    .child(spec("bonds", thousands(structure.bonds.len()), false))
-                    .when(structure.residues.len() > 1, |d| {
-                        d.child(spec(
-                            "molecules",
-                            thousands(structure.residues.len()),
-                            false,
-                        ))
-                    })
-                    .when(mass > 0.0 && mass < 1.0e6, |d| {
-                        d.child(spec("mass", format!("{mass:.2} g/mol"), false))
-                    })
-                    .when_some(structure.cell, |d, cell| {
-                        let [a, b, c] = cell.lengths();
-                        d.child(spec("cell", format!("{a:.2} × {b:.2} × {c:.2} Å"), false))
-                    })
-                    .children(self.periodic_tools(structure, cx))
-                    .when(structure.frame_count() > 1, |d| {
-                        d.child(spec("frames", thousands(structure.frame_count()), false))
-                    })
-                    .children(self.trajectory_analysis(structure, cx)),
-            )
-            .children(self.source_line(structure));
-        vec![
-            head.into_any_element(),
-            atoms.into_any_element(),
-            facts.into_any_element(),
-        ]
+            .child(self.atoms_part(structure, true, cx))
+            .children(self.cell_part(structure, cx))
+            .children(self.trajectory_analysis(structure, cx));
+        vec![head.into_any_element(), parts.into_any_element()]
     }
 
-    /// What is on screen, set like the opening of an article: the category in
-    /// small capitals, the name large, the sentence beneath it, then the
-    /// figures in a ruled table that reads straight down the left edge.
     /// The sequence, chain by chain, in numbered blocks of ten. A letter
     /// glows its residue in the viewport while pointed at and picks it out
     /// when clicked, and shift-clicked takes in the whole run from the one
@@ -10304,44 +10449,15 @@ impl Viewer {
         let fit = self.alignment.as_ref()?;
         let (reference, mobile) = (self.structure.as_ref()?, self.compare.as_ref()?);
         let open = self.alignment_open;
-        let head = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(theme::border())
-            .child(key("paired residues"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(theme::faint())
-                            .child(thousands(fit.aligned)),
-                    )
-                    .child(
-                        div()
-                            .id("open-alignment")
-                            .debug_selector(|| "open-alignment".into())
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .text_size(px(10.))
-                            .cursor_pointer()
-                            .text_color(theme::muted())
-                            .hover(|s| s.bg(theme::sunken()).text_color(theme::text()))
-                            .child(if open { "Hide" } else { "Show" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.alignment_open = !this.alignment_open;
-                                cx.notify();
-                            })),
-                    ),
-            );
+        let head = self.fold_row(
+            "open-alignment",
+            "Paired residues",
+            Some(thousands(fit.aligned)),
+            None,
+            open,
+            cx,
+            |this| this.alignment_open = !this.alignment_open,
+        );
         if !open {
             return Some(head.into_any_element());
         }
@@ -10492,11 +10608,11 @@ impl Viewer {
         let (name, blurb) = headline(structure);
         // The numbering is worth showing only when the file does not start at
         // one, which is the sign of a fragment or a trimmed construct.
-        // Water is no residue of the protein's.
+        // Water, ligands and ions are no residues of the protein's.
         let own: Vec<&crate::protein::Residue> = structure
             .residues
             .iter()
-            .filter(|r| !crate::protein::is_solvent(&r.name))
+            .filter(|r| !r.outside_polymer())
             .collect();
         let residues = match (own.first(), own.last()) {
             (Some(a), Some(b)) if a.seq != 1 => {
@@ -10504,162 +10620,118 @@ impl Viewer {
             }
             _ => format!("{} aa", thousands(own.len())),
         };
-        let chains = if structure.chains.len() <= 4 {
-            let ids = structure
-                .chains
-                .iter()
-                .map(|c| c.id.clone())
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("{}  ·  {}", structure.chains.len(), ids)
-        } else {
-            structure.chains.len().to_string()
-        };
+        let ligands = structure.ligands();
 
-        let head = div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .pt(px(15.))
-                    .pb(px(7.))
-                    .text_size(px(9.))
-                    .text_color(theme::faint())
-                    .child(spaced(&format!(
-                        "{}{} / {}",
-                        if self.compare.is_some() {
-                            "REFERENCE · "
-                        } else {
-                            ""
-                        },
-                        structure.source.label().to_uppercase(),
-                        // A file says what format it was; a download, whether
-                        // it was measured or predicted.
-                        match structure.format {
-                            Some(format) if structure.source.is_local() => format,
-                            _ => structure.source.kind(),
-                        }
-                        .to_uppercase()
-                    ))),
-            )
-            .child(
-                div()
-                    .font_family(theme::SERIF)
-                    .text_size(px(27.))
-                    .line_height(px(31.))
-                    .text_color(theme::ink())
-                    .child(name),
-            )
-            .when_some(blurb, |d, blurb| {
-                d.child(
-                    div()
-                        .pt(px(10.))
-                        .text_size(px(11.5))
-                        .line_height(px(18.))
-                        .text_color(theme::text())
-                        .child(blurb),
-                )
-            })
-            .children(self.assembly_choice(structure, cx))
-            .child(self.legend(structure, cx))
-            .children(self.colour_key(structure, cx))
-            .children(self.volume_tools(structure, cx))
-            .child(self.ligand_list(structure, cx))
-            .child(self.layer_list(cx));
-        let atoms = self.species_table(structure, cx);
         let facts = div()
             .flex()
             .flex_col()
+            .child(self.card_head(structure, name, blurb))
             .child(
                 div()
-                    .pt(px(16.))
+                    .pt(px(10.))
                     .flex()
-                    .flex_col()
-                    .child(spec("structure", structure.id.to_uppercase(), true))
-                    .child(spec("residues", residues, false))
-                    .child(spec("chains", chains, false))
-                    .child(spec("atoms", thousands(structure.atoms.len()), false))
-                    .child(spec(
-                        "mass",
-                        format!("{:.1} kDa", structure.mass_kda()),
-                        false,
+                    .gap(px(6.))
+                    .child(tile(
+                        structure.chains.len().to_string(),
+                        if structure.chains.len() == 1 {
+                            "chain"
+                        } else {
+                            "chains"
+                        },
                     ))
-                    // A deposited crystal's cell says nothing a reader of a
-                    // protein needs; a simulation box does.
-                    .when_some(structure.cell.filter(|_| periodic(structure)), |d, cell| {
-                        let [a, b, c] = cell.lengths();
-                        d.child(spec("cell", format!("{a:.2} × {b:.2} × {c:.2} Å"), false))
-                    })
-                    .children(self.periodic_tools(structure, cx))
+                    .child(tile(thousands(own.len()), "residues"))
+                    .child(tile(format!("{:.1}", structure.mass_kda()), "kDa"))
                     .when_some(structure.mean_confidence(), |d, c| {
-                        d.child(spec("pLDDT", format!("{c:.0}"), false))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .justify_between()
-                            .gap(px(10.))
-                            .py(px(8.))
-                            .border_b_1()
-                            .border_color(theme::border())
-                            .child(key("sequence"))
-                            .child(
-                                div()
-                                    .id("copy-sequence")
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .text_size(px(10.))
-                                    .cursor_pointer()
-                                    .when(self.copied, |d| {
-                                        d.text_color(theme::text()).bg(theme::sunken())
-                                    })
-                                    .when(!self.copied, |d| {
-                                        d.text_color(theme::muted()).hover(|s| {
-                                            s.bg(theme::sunken()).text_color(theme::text())
-                                        })
-                                    })
-                                    .child(if self.copied { "Copied" } else { "Copy" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_sequence(sequence.clone(), cx)
-                                    })),
-                            ),
-                    ),
+                        d.child(tile(format!("{c:.0}"), "pLDDT"))
+                    }),
             )
-            .child(self.sequence_view(structure, cx));
-        // The plots, each closed under a row of its own like the facts.
-        let plots = div()
+            .children(self.assembly_choice(structure, cx))
+            .child(self.legend(structure, cx));
+        // What the colours mean goes with what is seen, whichever card that is.
+        let colours = self.colour_key(structure, cx);
+        let maps = self.volume_tools(structure, cx);
+
+        // An overlay's card stands in for the structure's own, which goes
+        // under a row like the rest.
+        let (head, about) = match self.overlay_section(cx) {
+            Some(overlay) => (
+                card().child(overlay),
+                Some(self.fold(
+                    Part::About,
+                    format!("About {}", clip(&structure.id.to_uppercase(), 18)),
+                    Some("Reference".into()),
+                    None,
+                    false,
+                    cx,
+                    |_| facts,
+                )),
+            ),
+            None => (card().child(facts), None),
+        };
+        let head = head.children(colours).children(maps);
+
+        let names: Vec<&str> = ligands.iter().map(|(name, _)| name.as_str()).collect();
+        let named = match names.len() {
+            0..=3 => names.join(", "),
+            n => format!("{} and {} more", names[..2].join(", "), n - 2),
+        };
+        let copy = div()
+            .id("copy-sequence")
+            .debug_selector(|| "copy-sequence".into())
+            .flex_none()
+            .px(px(6.))
+            .rounded(px(4.))
+            .text_size(px(10.))
+            .when(self.copied, |d| {
+                d.text_color(theme::text()).bg(theme::sunken())
+            })
+            .when(!self.copied, |d| {
+                d.text_color(theme::muted())
+                    .hover(|s| s.bg(theme::sunken()).text_color(theme::text()))
+            })
+            .child(if self.copied { "Copied" } else { "Copy" })
+            // On the row, but not a click on it.
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.copy_sequence(sequence.clone(), cx)
+            }))
+            .into_any_element();
+        let parts = div()
+            .pt(px(10.))
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .pt(px(8.))
-                    .flex()
-                    .flex_col()
-                    .children(self.ramachandran(structure, cx))
-                    .children(self.pae_plot(structure, cx)),
-            )
-            .children(self.trajectory_analysis(structure, cx))
-            .when(structure.frame_count() > 1, |d| {
-                d.child(
-                    div()
-                        .pt(px(8.))
-                        .text_size(px(10.5))
-                        .text_color(theme::faint())
-                        .child(format!("{} frames", thousands(structure.frame_count()))),
-                )
+            .children(about)
+            .when(!ligands.is_empty(), |d| {
+                d.child(self.fold(
+                    Part::Ligands,
+                    "Ligands",
+                    Some(named),
+                    None,
+                    false,
+                    cx,
+                    |cx| self.ligand_list(structure, cx),
+                ))
             })
-            .children(self.source_line(structure));
-        self.overlay_section(cx)
-            .into_iter()
-            .chain([
-                head.into_any_element(),
-                atoms.into_any_element(),
-                facts.into_any_element(),
-                plots.into_any_element(),
-            ])
-            .collect()
+            .child(self.selections_part(cx))
+            .child(self.atoms_part(structure, false, cx))
+            // A deposited crystal's cell says nothing a reader of a protein
+            // needs; a simulation box does.
+            .when(periodic(structure), |d| {
+                d.children(self.cell_part(structure, cx))
+            })
+            .child(self.fold(
+                Part::Sequence,
+                "Sequence",
+                Some(residues),
+                Some(copy),
+                false,
+                cx,
+                |cx| self.sequence_view(structure, cx),
+            ))
+            .children(self.ramachandran(structure, cx))
+            .children(self.pae_plot(structure, cx))
+            .children(self.trajectory_analysis(structure, cx));
+        vec![head.into_any_element(), parts.into_any_element()]
     }
 
     /// The search, the status and what is known of the structure: a column
@@ -10716,7 +10788,7 @@ impl Viewer {
                                 .pb(px(20.))
                                 // Model, steps and pLDDT: the settings for Fold and Compare.
                                 .when(folding, |d| d.children(self.plugin_options(cx)))
-                                .child(self.status(cx))
+                                .children(self.status())
                                 .map(|d| match structure {
                                     Some(_) => d.child(
                                         div()
@@ -10724,7 +10796,6 @@ impl Viewer {
                                             .flex_col()
                                             .px(px(20.))
                                             .pb(px(20.))
-                                            .child(rule())
                                             .children(sections),
                                     ),
                                     None => d.children(sections),
@@ -10756,7 +10827,7 @@ impl Viewer {
                     .overflow_y_scroll()
                     .child(self.search(focused, cx))
                     .when(folding, |d| d.children(self.plugin_options(cx)))
-                    .child(self.status(cx)),
+                    .children(self.status()),
             )
             .child(
                 div()
@@ -10772,7 +10843,7 @@ impl Viewer {
                                 .flex_basis(px(PANEL_WIDTH))
                                 .max_w(px(PANEL_WIDTH + 120.))
                                 .min_w(px(PANEL_WIDTH))
-                                .when(has_structure, |d| d.px(px(20.)).pt(px(4.)))
+                                .when(has_structure, |d| d.px(px(20.)).pt(px(18.)))
                                 .when(!has_structure, |d| d.pt(px(18.)))
                                 .child(section)
                         }),
@@ -10846,7 +10917,6 @@ impl Viewer {
                 self.style,
                 self.traced,
             ))
-            .children(self.comparison(cx))
             .when(self.busy.is_none(), |d| {
                 let cards: Vec<gpui::AnyElement> = [
                     self.measure_card(cx),
@@ -10865,7 +10935,8 @@ impl Viewer {
                         d.child(
                             div()
                                 .absolute()
-                                .top(px(56.))
+                                // Clear of the bars over the view.
+                                .top(px(if self.fit.is_some() { 96. } else { 56. }))
                                 .right(px(20.))
                                 .flex()
                                 .flex_col()
@@ -10917,6 +10988,20 @@ impl Viewer {
             )
             .when(has_structure && self.busy.is_none() && !self.visible().is_empty(), |d| {
                 d.children(self.controls(cx))
+            })
+            // With the controls away, the overlay's bar stays: it is what
+            // brings back a pair with both halves hidden.
+            .when(self.busy.is_some() || self.visible().is_empty(), |d| {
+                d.children(self.comparison(cx).map(|bar| {
+                    div()
+                        .absolute()
+                        .top(px(12.))
+                        .left(px(16.))
+                        .right(px(16.))
+                        .flex()
+                        .justify_center()
+                        .child(bar)
+                }))
             })
             .when(has_structure && self.busy.is_none() && self.frame_count() > 1, |d| {
                 d.child(self.transport(cx))
@@ -12398,6 +12483,75 @@ mod ui_tests {
         cx.run_until_parked();
     }
 
+    /// Haemoglobin, with the panel's parts as they come.
+    fn haemoglobin(cx: &mut TestAppContext) -> (Entity<Viewer>, &mut VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| Viewer::new(Mode::View, window, cx));
+        cx.simulate_resize(gpui::size(px(1300.), px(1000.)));
+        view.update(cx, |this, cx| {
+            let s = formats::load_bytes(SAMPLES[5].file, SAMPLES[5].bytes.to_vec()).unwrap();
+            this.show(s, cx);
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn the_panels_parts_open_and_close_at_a_click(cx: &mut TestAppContext) {
+        let (view, cx) = haemoglobin(cx);
+        // Closed as they come, each opens at its row and closes again.
+        // Where a thing was drawn is not forgotten once it goes, so that one
+        // has closed is asked of the panel.
+        for (part, inside) in [
+            (Part::Ligands, "ligand-dot-HEM"),
+            (Part::Selections, "select-field"),
+            (Part::Atoms, "dot-C"),
+            (Part::Sequence, "residue-3"),
+        ] {
+            let row = part.id();
+            assert!(cx.debug_bounds(inside).is_none(), "{row} came open");
+            click(cx, row);
+            assert!(cx.debug_bounds(inside).is_some(), "{row} did not open");
+            click(cx, row);
+            assert!(!view.update(cx, |this, _| this.folds[&part]), "{row}");
+        }
+        // Copying the sequence is not a click on its row.
+        click(cx, "copy-sequence");
+        assert!(view.update(cx, |this, _| this.copied));
+        assert!(!view.update(cx, |this, _| this.folds[&Part::Sequence]));
+    }
+
+    #[gpui::test]
+    fn a_part_with_something_to_show_comes_open(cx: &mut TestAppContext) {
+        // The selections once there is one, wherever it was made.
+        let (view, cx) = haemoglobin(cx);
+        assert!(cx.debug_bounds("select-field").is_none());
+        assert!(view.update(cx, |this, cx| this.add_layer("resn HIS", cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("select-field").is_some());
+        // And a molecule's atoms, there being little else to it.
+        assert!(cx.debug_bounds("dot-C").is_none());
+        view.update(cx, |this, cx| {
+            let s = formats::load_bytes(SAMPLES[0].file, SAMPLES[0].bytes.to_vec()).unwrap();
+            this.show(s, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("dot-C").is_some());
+    }
+
+    #[gpui::test]
+    fn a_chains_picker_keeps_to_the_panel(cx: &mut TestAppContext) {
+        let (_view, cx) = haemoglobin(cx);
+        // The second is at the right of its line, the picker under both.
+        let (first, second) = (
+            cx.debug_bounds("chain-dot-0").unwrap(),
+            cx.debug_bounds("chain-dot-1").unwrap(),
+        );
+        assert!(second.left() > first.right() && second.top() == first.top());
+        click(cx, "chain-dot-1");
+        let swatch = cx.debug_bounds("swatch-0").expect("no picker");
+        assert!(swatch.left() < second.left());
+    }
+
     fn colors(view: &Entity<Viewer>, cx: &mut VisualTestContext) -> Vec<[f32; 3]> {
         view.update(cx, |this, _| {
             this.scene.spheres.iter().map(|s| s.color).collect()
@@ -12991,6 +13145,7 @@ mod ui_tests {
             this.show(s, cx);
         });
         cx.run_until_parked();
+        click(cx, "part-sequence");
         let glows = |view: &Entity<Viewer>, cx: &mut VisualTestContext| {
             // In Cartoon a residue is painted on the ribbon: what differs
             // from the scene with nothing marked.
@@ -13048,6 +13203,7 @@ mod ui_tests {
             this.show(s, cx);
         });
         cx.run_until_parked();
+        click(cx, "part-sequence");
         let shift_click = |cx: &mut VisualTestContext, selector: &'static str| {
             let at = cx.debug_bounds(selector).unwrap().center();
             cx.simulate_click(at, Modifiers::shift());
@@ -13112,6 +13268,7 @@ mod ui_tests {
             this.show(s, cx);
         });
         cx.run_until_parked();
+        click(cx, "part-sequence");
         click(cx, "residue-3");
 
         // A residue of the protein in plain view: its CA is what is picked
@@ -13274,6 +13431,7 @@ mod ui_tests {
             })
         };
 
+        click(cx, "part-ligands");
         click(cx, "ligand-site-HEM");
         let (first, labels) =
             view.update(cx, |this, _| (this.site.clone(), this.site_labels().len()));
@@ -13567,6 +13725,26 @@ mod ui_tests {
             settings::hex(worn(&view, cx).0[1]).to_lowercase(),
             "#ffcc00"
         );
+        // The bar is centred under the controls and clear of them, in a wide
+        // window and a narrow one, and outlasts hiding both halves.
+        for width in [1300., 900., 620.] {
+            cx.simulate_resize(gpui::size(px(width), px(1000.)));
+            cx.run_until_parked();
+            let top = cx.debug_bounds("top-controls").expect("no controls");
+            let bar = cx.debug_bounds("comparison").expect("no bar");
+            assert!(bar.top() >= top.bottom(), "{width}: {bar:?} over {top:?}");
+            assert!(bar.left() >= top.left() && bar.right() <= top.right());
+            assert!((bar.center().x - top.center().x).abs() < px(1.));
+        }
+        cx.simulate_resize(gpui::size(px(1300.), px(1000.)));
+        cx.run_until_parked();
+        click(cx, "show-pair-0");
+        click(cx, "show-pair-1");
+        assert!(view.update(cx, |this, _| this.visible().is_empty()));
+        click(cx, "show-pair-0");
+        click(cx, "show-pair-1");
+        assert!(view.update(cx, |this, _| this.visible().len() == 2));
+
         click(cx, "comparison-close");
         view.update(cx, |this, cx| {
             assert!(this.compare.is_none() && this.overlay_section(cx).is_none());
@@ -13665,6 +13843,7 @@ mod ui_tests {
             view.update(cx, |this, _| this.base.spheres.len())
         };
         let without = spheres(&view, cx);
+        click(cx, "part-atoms");
         click(cx, "show-water");
         assert!(view.update(cx, |this, _| !this.appearance.hide_solvent));
         assert_eq!(
@@ -13924,6 +14103,7 @@ mod ui_tests {
             && this.layers.is_empty()));
 
         // Typed into its field: the histidines by the irons, as sticks.
+        click(cx, "part-selections");
         let field = cx.debug_bounds("select-field").expect("no selection field");
         cx.simulate_click(field.center(), Modifiers::none());
         cx.simulate_input("byres (resn HIS and within 3 of elem Fe)");
@@ -14523,6 +14703,7 @@ mod ui_tests {
             this.set_coloring(Coloring::Element, cx);
         });
         cx.run_until_parked();
+        click(cx, "part-atoms");
         // Under Element there is nothing for it to do, so it is not offered.
         assert!(cx.debug_bounds("scheme-colours-carbons").is_none());
 
@@ -14751,6 +14932,7 @@ mod ui_tests {
         };
 
         // A colour picked goes on the carbons first, and leaves the scheme be.
+        click(cx, "part-ligands");
         click(cx, "ligand-dot-HEM");
         click(cx, "swatch-1");
         assert_eq!(haem(&view, cx), Some(LigandPaint::Carbons(SWATCHES[0])));

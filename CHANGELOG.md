@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Side panel
+- **A card in place of the long list.** The name, where it is from, the
+  figures that matter and the chains sit on one card. Ligands, selections,
+  atoms, the sequence and the plots are rows under it that open at a click.
+  Atoms come open for a molecule, the cell for a simulation box, and
+  selections once there is one. In an overlay the card is the overlay's.
+- **Narrower, with a small title**, set in Quicksand.
+- **The count of residues leaves out ligands and ions**, as it did water:
+  haemoglobin has 574, not 580.
+
+### Overlay
+- **The overlay's bar over the view is one bar**, centred under the others and
+  made like them, and never under the controls in a narrow window. It says how
+  many of the paired residues the RMSD is of; how they were aligned is in the
+  hint over it, and in the panel. It stays when both structures are hidden.
+
+### Fixes
+- **Folding installs again.** Apple's repository moved on to SimpleFold2,
+  which profold does not drive, so setting folding up for the first time
+  failed. It now takes the branch SimpleFold lives on, and replaces the
+  wrong copy a failed attempt left behind.
+
 ## 0.6.0 — 2026-12-22
 
 ### Overlay

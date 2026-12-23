@@ -73,7 +73,7 @@ pub fn set_vertical(vertical: bool) {
 
 /// How wide the panel is beside the viewport, and how tall its band is
 /// under it, as dragged by the divider. Shared by every tab.
-pub const SIDE_WIDTH: f32 = 372.0;
+pub const SIDE_WIDTH: f32 = 320.0;
 pub const BAND_HEIGHT: f32 = 300.0;
 static SIDE: AtomicU32 = AtomicU32::new(SIDE_WIDTH.to_bits());
 static BAND: AtomicU32 = AtomicU32::new(BAND_HEIGHT.to_bits());
@@ -172,25 +172,17 @@ pub const MONO: &str = "Consolas";
 #[cfg(not(any(target_os = "macos", windows)))]
 pub const MONO: &str = "DejaVu Sans Mono";
 
-/// Display serif, used for the name of the structure on screen: Charis SIL,
-/// Charter's open twin, shipped inside the app so it is the same on every
-/// system.
-pub const SERIF: &str = "Charis SIL";
-
-/// Rounded sans for the wordmark at the head of the panel: Nunito SemiBold,
-/// shipped inside the app like Charis.
-pub const ROUNDED: &str = "Nunito";
+/// Rounded sans for the wordmark at the head of the panel: Quicksand Bold,
+/// shipped inside the app so it is the same on every system.
+pub const ROUNDED: &str = "Quicksand";
 
 /// Registers the fonts the app carries, before any window draws.
 pub fn add_fonts(cx: &mut gpui::App) {
-    static CHARIS_REGULAR: &[u8] = include_bytes!("../assets/fonts/CharisSIL-Regular.ttf");
-    static CHARIS_BOLD: &[u8] = include_bytes!("../assets/fonts/CharisSIL-Bold.ttf");
-    static NUNITO_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Nunito-SemiBold.ttf");
-    if let Err(e) = cx.text_system().add_fonts(vec![
-        std::borrow::Cow::Borrowed(CHARIS_REGULAR),
-        std::borrow::Cow::Borrowed(CHARIS_BOLD),
-        std::borrow::Cow::Borrowed(NUNITO_SEMIBOLD),
-    ]) {
+    static QUICKSAND_BOLD: &[u8] = include_bytes!("../assets/fonts/Quicksand-Bold.ttf");
+    if let Err(e) = cx
+        .text_system()
+        .add_fonts(vec![std::borrow::Cow::Borrowed(QUICKSAND_BOLD)])
+    {
         eprintln!("profold: couldn't load the display font: {e}");
     }
 }

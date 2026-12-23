@@ -287,7 +287,7 @@ other element keeps its own colour.
 layout button beside it moves the side panel under the view, for tall or
 phone-shaped windows.
 
-**Atoms.** The side panel lists every element, or every atom type for a
+**Atoms.** *Atoms* in the side panel lists every element, or every atom type for a
 simulation, with its own size, opacity and colour. Preferences outlive the
 session in `~/.profold/settings.json`.
 
@@ -464,10 +464,11 @@ Folding is a plugin, compiled in by the `simplefold` Cargo feature, which is on
 by default. `cargo build --no-default-features` builds the viewer on its own.
 
 SimpleFold is a Python package, so the first fold sets up a private environment
-under `~/.profold`: a shallow clone of `apple/ml-simplefold`, a Python 3.11
-virtualenv, ESM, and on Apple silicon the MLX backend. It downloads several
-gigabytes, once, and progress streams into the left panel. It needs `git` and
-[`uv`](https://docs.astral.sh/uv/) on the system:
+under `~/.profold`: a shallow clone of `apple/ml-simplefold` (its
+`simplefold1` branch), a Python 3.11 virtualenv, ESM, and on Apple silicon the
+MLX backend. It downloads several gigabytes, once, and progress streams into
+the left panel. It needs `git` and [`uv`](https://docs.astral.sh/uv/) on the
+system:
 
 | | Install uv with |
 | --- | --- |
