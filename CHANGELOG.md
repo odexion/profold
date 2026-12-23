@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Claude and Codex
+- **Claude and Codex can drive profold**, through an MCP server built in. It runs
+  console commands and waits for them to finish, reads back what is open as
+  data (chains, ligands, binding sites, measurements, overlays, analysis), and
+  sees the view as a picture.
+- **`profold mcp connect claude-code`**, `claude-desktop` or `codex` sets it up in
+  one step. It uses the plan you are already signed in with there: no API key,
+  no credits.
+- **A guide for the model**, served by the server a topic at a time, so that it
+  knows the commands and what the numbers mean.
+- **Where an overlay's two structures differ**, as data: the regions that lie
+  furthest apart, substitutions, residues without a counterpart, and the whole
+  alignment with each pair's distance on request.
+- **Off until you turn it on**, with `connect`, `profold mcp on` or `mcp on` in the
+  console. Only programs on your own computer that can read your files can
+  reach it, and it never writes over a file unless told to.
+
 ### Side panel
 - **A card in place of the long list.** The name, where it is from, the
   figures that matter and the chains sit on one card. Ligands, selections,
@@ -17,6 +34,8 @@
   made like them, and never under the controls in a narrow window. It says how
   many of the paired residues the RMSD is of; how they were aligned is in the
   hint over it, and in the panel. It stays when both structures are hidden.
+- `color deviation` in the console colours an overlay by how far apart its
+  paired residues lie, as the panel does.
 
 ### Fixes
 

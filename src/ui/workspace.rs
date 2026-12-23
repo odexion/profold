@@ -685,7 +685,12 @@ impl Workspace {
         self.tabs[self.active].clone()
     }
 
-    fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Every tab, in the bar's order, and which is in front.
+    pub fn tabs(&self) -> (&[Entity<Viewer>], usize) {
+        (&self.tabs, self.active)
+    }
+
+    pub fn activate(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if i >= self.tabs.len() {
             return;
         }

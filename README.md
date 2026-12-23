@@ -452,6 +452,83 @@ Either structure can be hidden, from the pills in the viewer or by clicking its
 row in the legend, so you can look at one on its own without losing the
 alignment or having to fetch it again.
 
+## Using it with Claude or Codex
+
+Tell Claude or Codex what you want in plain words, and it works the profold
+window you have open: *"Overlay myoglobin 1MBN on chain A of 4HHB and tell me
+where they differ."* It opens, overlays, colours, selects and measures, reads
+the numbers back and looks at the view, while you watch.
+
+It runs in the app you already have, on the plan you are signed in with there:
+Claude Code or Claude Desktop with your Claude plan, Codex with your ChatGPT
+plan. There is no API key and there are no API credits to buy, and profold never
+asks for, sees or keeps your login. What it uses counts towards your plan's
+limits.
+
+Install the app you want, sign in to it as you usually do, then run the line for
+it, once:
+
+```sh
+profold mcp connect claude-code
+profold mcp connect claude-desktop
+profold mcp connect codex
+```
+
+This registers profold with it and lets it drive the window. It is safe to run
+again, and should be if you move profold. A new session or chat then has the
+tools:
+
+- **Claude Code:** `claude --model sonnet`
+- **Claude Desktop:** quit it and open it again, then choose the model, Sonnet
+  say, in the model menu
+- **Codex:** `codex`
+
+Sonnet is enough for this and uses less of your plan than Opus. The server
+carries its own guide, so the model needs to know nothing of profold beforehand.
+
+`profold mcp off` stops all of it, and so does `mcp off` in the console; nothing
+listens unless it is on.
+
+<details>
+<summary>What <code>connect</code> does, and other clients</summary>
+
+For Claude Code and Codex it runs their own commands, with profold's whole path:
+
+```sh
+claude mcp add --scope user profold -- /path/to/profold mcp
+codex mcp add profold -- /path/to/profold mcp
+```
+
+For Claude Desktop it adds profold to `claude_desktop_config.json` (*Settings ›
+Developer › Edit Config*), leaves everything else in it alone, and keeps a copy
+of the file as it was beside it. To undo it, take the entry out there, or run
+`claude mcp remove --scope user profold` or `codex mcp remove profold`.
+
+Any other [MCP](https://modelcontextprotocol.io) client can start the server
+itself: the command is `profold mcp`, over stdio. Turn it on with
+`profold mcp on`.
+
+Codex gives a tool a minute. For longer films, add `tool_timeout_sec = 600` under
+`[mcp_servers.profold]` in `~/.codex/config.toml`.
+
+</details>
+
+| Tool | What it does | |
+| --- | --- | --- |
+| `guide` | How to do each kind of task, and what the numbers mean ([docs/agent-guide.md](docs/agent-guide.md)) | only reads |
+| `run_command` | Runs console commands, and waits for each to finish | changes the view |
+| `save_files` | Runs commands that write files: `save` and `movie` | writes files |
+| `describe` | What is open, as data: chains, ligands, binding site, measurements, where an overlay's two structures differ, analysis | only reads |
+| `picture` | The view, as an image | only reads |
+| `list_commands` | Every command, and how atoms are selected | only reads |
+
+A file that is already there is not written over unless you say so. If profold
+is not running, `run_command` opens it, and works in a new tab beside the ones
+you had. The server is reached only from your own computer, with a secret token
+kept in `~/.profold/mcp` where only you can read it. What the model reads from
+the window, pictures included, goes to Anthropic or OpenAI as anything you give
+it does.
+
 ## Folding
 
 Folding happens in a tab of its own, which you open from the **+** in the tab
@@ -599,6 +676,7 @@ cargo test --release readme_gallery -- --ignored
 | [`dssp.rs`](src/dssp.rs) | Secondary structure from backbone geometry |
 | [`align.rs`](src/align.rs) | Superposition and RMSD |
 | [`tmalign.rs`](src/tmalign.rs) | Aligning two chains by shape, and the TM-score |
+| [`compare.rs`](src/compare.rs) | Where an overlay's two structures differ, as data |
 | [`assembly.rs`](src/assembly.rs) | Biological assemblies from the deposited chains and their symmetry |
 | [`select.rs`](src/select.rs) | The selection language |
 | [`measure.rs`](src/measure.rs), [`contacts.rs`](src/contacts.rs) | Distances, angles and dihedrals; a ligand's contacts |
@@ -614,6 +692,8 @@ cargo test --release readme_gallery -- --ignored
 | [`update.rs`](src/update.rs) | Checking GitHub releases, and replacing the app with a new one |
 | [`fetch.rs`](src/fetch.rs) | Input classification, RCSB / AlphaFold / UniProt / PubChem |
 | [`search.rs`](src/search.rs) | Search by name or gene across the PDB, UniProt and PubChem, and the ranking |
+| [`mcp.rs`](src/mcp.rs), [`link.rs`](src/link.rs), [`ui/remote.rs`](src/ui/remote.rs) | The MCP server, its line to the running window, and what the window does with it |
+| [`connect.rs`](src/connect.rs) | `profold mcp connect`: registering it with Claude and Codex |
 | [`plugins/simplefold/`](src/plugins/simplefold/) | The folding plugin: jobs, settings, and the SimpleFold subprocess |
 | [`ui/`](src/ui/) | The GPUI views: the tabbed window, and the viewer each tab is |
 

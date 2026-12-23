@@ -32,6 +32,8 @@ use crate::select::Selection;
 mod console;
 #[path = "export.rs"]
 mod export;
+#[path = "remote.rs"]
+pub mod remote;
 #[path = "session.rs"]
 mod session;
 use crate::measure::{self, Measurement};
@@ -809,6 +811,9 @@ pub struct Viewer {
     log: Vec<SharedString>,
     error: Option<SharedString>,
     task: Option<Task<()>>,
+    /// How many times something has opened here, for telling whether a
+    /// command that opens something did.
+    opened: usize,
 }
 
 impl Viewer {
@@ -1064,6 +1069,7 @@ impl Viewer {
             log: Vec::new(),
             error: None,
             task: None,
+            opened: 0,
         }
     }
 
@@ -1898,6 +1904,9 @@ impl Viewer {
                     // Zoom is a ratio, so it is eased as one.
                     c.zoom = zoom0 * (zoom1 / zoom0).powf(e);
                     c.pan = [pan0[0] * (1.0 - e), pan0[1] * (1.0 - e)];
+                    if k == FLY_FRAMES {
+                        this.fly_task = None;
+                    }
                     cx.notify();
                 });
                 if going.is_err() {
@@ -1932,6 +1941,9 @@ impl Viewer {
                         [0, 1, 2].map(|i| start.center[i] + (view.center[i] - start.center[i]) * e);
                     c.zoom = start.zoom * (view.zoom / start.zoom).powf(e);
                     c.pan = [0, 1].map(|i| start.pan[i] + (view.pan[i] - start.pan[i]) * e);
+                    if k == FLY_FRAMES {
+                        this.fly_task = None;
+                    }
                     cx.notify();
                 });
                 if going.is_err() {
@@ -2155,6 +2167,7 @@ impl Viewer {
             // Said while this was on its way.
             self.error = None;
         }
+        self.opened += usize::from(result.is_ok());
         match result {
             // A trajectory with as many atoms as the structure shown moves
             // that structure's atoms, rather than standing in for it.
@@ -2733,6 +2746,7 @@ impl Viewer {
                 self.progress = None;
                 self.error = None;
                 self.note(format!("RMSD {rmsd:.2} A over {matched} Ca"));
+                self.opened += 1;
                 self.show_comparison(reference, prediction, rmsd, matched, cx);
             }
             Err(e) => self.finish(Err(e), cx),
@@ -2777,6 +2791,7 @@ impl Viewer {
                 .and_then(|text| self.open_session(&text, cx));
             match opened {
                 Ok(()) => {
+                    self.opened += 1;
                     self.origin = Some(absolute.to_string_lossy().into_owned());
                     crate::settings::remember(&absolute.to_string_lossy());
                     self.note(format!("Opened the session {}", path.display()));

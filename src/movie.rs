@@ -2058,7 +2058,7 @@ fn move_frames(made: &Path, target: &Path, aside: &Path) -> std::io::Result<()> 
 /// The file or folder a film asked for at `path` is made as: with its
 /// format's extension, in place of another film's, or after a name that
 /// only has a dot in it, as `run.v2` does.
-fn film_path(path: &Path, format: Format) -> PathBuf {
+pub fn film_path(path: &Path, format: Format) -> PathBuf {
     let ends_as_film = path
         .extension()
         .and_then(|e| e.to_str())

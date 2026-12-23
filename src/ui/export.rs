@@ -648,7 +648,10 @@ impl Viewer {
                 match r {
                     Ok(path) => {
                         this.note(format!("Saved {}", path.display()));
-                        cx.reveal_path(&path);
+                        // Tests have no Finder to show it in.
+                        if !cfg!(test) {
+                            cx.reveal_path(&path);
+                        }
                     }
                     Err(e) if e.to_string() == "cancelled" => {
                         this.note("Film cancelled".to_string())
@@ -737,6 +740,11 @@ impl Viewer {
         self.set_options(o, cx);
         self.open_movie(cx);
         Some(t)
+    }
+
+    /// The film being made, while one is.
+    pub(super) fn film(&self) -> Option<Arc<movie::Progress>> {
+        self.movie.progress.clone()
     }
 
     pub(super) fn recording(&self) -> bool {
