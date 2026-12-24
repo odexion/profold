@@ -1,0 +1,14 @@
+# Goes from one ligand to the next, and names each.
+reset()
+show("cartoon", "color chain", "spheres ligand")
+hold(1)
+
+for ligand in residues("ligand and not hydrogen")[:6]:
+    caption(ligand)
+    with together():
+        face(ligand, 2)                 # round to its side
+        focus(ligand, 2, margin=6)      # and up to it
+    orbit(40, 2, ease="linear")
+
+caption()
+reset(2)

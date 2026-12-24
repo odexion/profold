@@ -57,7 +57,7 @@ focus chain A and resn HEM
 ```
 
 Topics to read next: `open` for getting structures, `select` for choosing atoms,
-`compare` for two proteins, `measure`, `ligands`, `figures`, `trajectories`,
+`compare` for two proteins, `measure`, `ligands`, `figures`, `scenes`, `trajectories`,
 `assemblies`, `save`, and `limits` when something does not behave.
 
 ## open: Opening structures
@@ -681,10 +681,55 @@ movie /tmp/final.mp4 turn=360 seconds=8 fps=30 size=1080p aa=2 quality=80 bg=#ff
   `ink=#000000` write on it.
 - Large and long films take minutes. Try 720p and a few seconds first, and say what you are
   doing.
+- `scene` or `scene=/path/tour.scene` films a script: see `scenes`.
 - `record` and `record stop` take down a path the user moves the camera along; `movie
   /path/tour.gif recorded` films it. Without the user there is nothing to record.
 
 `run /path/script.txt` runs commands from a file, one on each line.
+
+## scenes: Scenes, scripts that move the camera
+
+Tours, presentations and films with more than one move, written as a script.
+
+For one turn, `movie … turn=360` does. For anything that goes somewhere, stops, cuts or
+changes what is shown, write a scene. `run_scene` takes the script, plays it in the
+window and says how long it is, or the line where it is wrong.
+
+1. `describe`, for the chains, ligands and numbers to use in selections.
+2. `run_scene` with the script. Start with `reset()`, so that it does not depend on where
+   the user left the view.
+3. `run_command` with `scene at 3.5`, then `picture`: once for each shot. Mend what is out
+   of the picture, hidden or cut, and run it again. `picture` leaves the caption out.
+4. If the user wants a file, `save_files` with `movie /path/tour.mp4 scene size=1080p`. The
+   length is the script's, so `seconds=` is refused. `scene=/path/tour.scene` films a file.
+5. `scene stop` gives the user back the view they had. Otherwise the scene stays on its
+   last moment.
+
+`scene play` and `scene pause` do that, `scene /path/tour.scene` opens and plays a file, and
+`scene show` opens the script beside the view for the user to read or change. Moving the
+view by hand pauses it. `.profold` sessions keep the script.
+
+What makes a good one: three or four seconds to a move, a `hold` where there is something to
+read, the lens at 30 to 60 degrees, the part spoken of shown as sticks or spheres over a
+cartoon, and few captions. The caption says what is seen, from the structure and not from
+memory.
+
+```profold scene
+reset()
+show("cartoon", "color chain", "sticks resn HEM")
+caption("Four chains, a haem in each", seconds=4)
+orbit(120, 4)
+with together():
+    face("chain A and resn HEM", 2)
+    focus("chain A and resn HEM", 2, margin=5)
+near = "byres (within 4 of (chain A and resn HEM)) and chain A and protein"
+show(f"sticks {near}")
+caption(f"{count(near, of='residues')} residues within 4 Å")
+orbit(60, 4, ease="linear")
+hold(1)
+```
+
+The rest is the reference.
 
 ## limits: Limits and common mistakes
 

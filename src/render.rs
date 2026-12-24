@@ -727,7 +727,17 @@ impl Style {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Air that thickens with distance: what lies at `from` ångström from the eye
+/// or nearer is clear, what lies at `to` or further has gone `strength` of
+/// the way to the page, and in between it goes smoothly.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Haze {
+    pub from: f32,
+    pub to: f32,
+    pub strength: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     /// World to view, as rows. Dragging turns it about the screen's own
     /// axes, trackball fashion, so the molecule can go all the way round in
@@ -744,6 +754,13 @@ pub struct Camera {
     /// Only what lies between these two depths is drawn, near then far, in
     /// view space about the centre: a slice through the structure.
     pub slab: Option<[f32; 2]>,
+    /// How close to the eye, in ångström, things are still drawn in
+    /// perspective, for a camera that goes in among the atoms: a ball or rod
+    /// any nearer is left out whole. Zero draws as a camera outside does,
+    /// which must stay well clear of them.
+    pub near: f32,
+    /// In place of the style's own fog, when set.
+    pub haze: Option<Haze>,
 }
 
 impl Camera {
@@ -759,15 +776,62 @@ impl Camera {
         if !self.perspective {
             return (v, 1.0);
         }
+        if let Some(eye) = self.lens() {
+            // The factor runs from nothing to very large in one frame here,
+            // so depth is stretched by it as well as size: `ln k` does that,
+            // its slope being `k / eye`. A ball then stays a ball, and meets
+            // its bonds where it should, at any distance.
+            let k = eye / (eye - v[2]).max(self.near * 0.25);
+            return ([v[0] * k, v[1] * k, eye * k.ln()], k);
+        }
         let k = 1.0 / (1.0 - v[2] / (Self::EYE * self.radius)).max(0.2);
         ([v[0] * k, v[1] * k, v[2]], k)
     }
 
-    /// The nearest and furthest depths drawn.
+    /// How far the eye stands from the centre, in ångström.
+    pub fn eye(&self) -> f32 {
+        Self::EYE * self.radius
+    }
+
+    /// The same, for a camera that may go in among the atoms.
+    pub fn lens(&self) -> Option<f32> {
+        (self.perspective && self.near > 0.0).then(|| self.eye())
+    }
+
+    /// The depth in view space of something drawn at depth `z`: the way back
+    /// from `warp`.
+    pub fn unwarp(&self, z: f32) -> f32 {
+        match self.lens() {
+            Some(eye) => eye - eye * (-z / eye).exp(),
+            None => z,
+        }
+    }
+
+    /// Whether a ball about `v` in view space is far enough from the eye to
+    /// be drawn.
+    pub fn clears(&self, v: [f32; 3], r: f32) -> bool {
+        self.lens().is_none_or(|eye| eye - v[2] - r >= self.near)
+    }
+
+    /// How far the haze has taken what lies at depth `z` in view space.
+    pub fn haze_at(&self, z: f32) -> f32 {
+        let Some(h) = self.haze else { return 0.0 };
+        let t = ((self.eye() - z - h.from) / (h.to - h.from).max(1e-3)).clamp(0.0, 1.0);
+        h.strength * t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The nearest and furthest depths drawn, as `warp` gives them.
     pub fn depths(&self) -> (f32, f32) {
-        match self.slab {
+        let (near, far) = match self.slab {
             Some([near, far]) => (near, far),
             None => (f32::INFINITY, f32::NEG_INFINITY),
+        };
+        match self.lens() {
+            Some(eye) => {
+                let at = |z: f32| self.warp([0.0, 0.0, z]).0[2];
+                (at(near.min(eye - self.near)), at(far))
+            }
+            None => (near, far),
         }
     }
 
@@ -871,6 +935,8 @@ impl Camera {
                 radius: 1.0,
                 perspective: false,
                 slab: None,
+                near: 0.0,
+                haze: None,
             };
         }
         let center = [
@@ -894,6 +960,8 @@ impl Camera {
             radius,
             perspective: false,
             slab: None,
+            near: 0.0,
+            haze: None,
         }
     }
 
@@ -990,6 +1058,7 @@ pub(crate) fn mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     m
 }
 
+#[cfg(test)]
 fn transpose(a: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let mut m = [[0.0; 3]; 3];
     for i in 0..3 {
@@ -2015,11 +2084,19 @@ pub fn pick(
     let (near, far) = cam.depths();
     let within = |z: Option<f32>| z.filter(|z| *z <= near && *z >= far);
     let ball = |c: [f32; 3], r: f32| {
-        let (v, k) = cam.warp(to_view(c));
+        let v = to_view(c);
+        if !cam.clears(v, r) {
+            return None;
+        }
+        let (v, k) = cam.warp(v);
         within(sphere_depth(v, (r * k).max(slack), p))
     };
     let rod = |a: [f32; 3], b: [f32; 3], r: f32| {
-        let ((a, ka), (b, kb)) = (cam.warp(to_view(a)), cam.warp(to_view(b)));
+        let (a, b) = (to_view(a), to_view(b));
+        if !cam.clears(a, r) || !cam.clears(b, r) {
+            return None;
+        }
+        let ((a, ka), (b, kb)) = (cam.warp(a), cam.warp(b));
         within(capsule_depth(a, b, (r * (ka + kb) * 0.5).max(slack), p))
     };
 
@@ -3228,9 +3305,10 @@ pub fn render_cpu(
     // finished opaque frame back to front.
     let mut zmin = f32::MAX;
     let mut zmax = f32::MIN;
+    let front = cam.lens().map_or(f32::INFINITY, |eye| eye - cam.near);
     let mut track = |lo: f32, hi: f32| {
-        zmin = zmin.min(lo);
-        zmax = zmax.max(hi);
+        zmin = zmin.min(lo.min(front));
+        zmax = zmax.max(hi.min(front));
     };
     let mut opaque: Vec<(Prim, (usize, usize))> = Vec::new();
     let mut translucent: Vec<(f32, Prim, (usize, usize))> = Vec::new();
@@ -3238,9 +3316,13 @@ pub fn render_cpu(
         if s.alpha <= 0.0 || s.r <= 0.0 {
             continue;
         }
-        let (v, w) = cam.warp(to_view(s.c));
-        let r = s.r * w;
+        let v = to_view(s.c);
         track(v[2] - s.r, v[2] + s.r);
+        if !cam.clears(v, s.r) {
+            continue;
+        }
+        let (v, w) = cam.warp(v);
+        let r = s.r * w;
         let Some(rows) = grid.sphere_rows(v, r) else {
             continue;
         };
@@ -3254,10 +3336,13 @@ pub fn render_cpu(
         if c.alpha <= 0.0 {
             continue;
         }
-        let (a, wa) = cam.warp(to_view(c.a));
-        let (b, wb) = cam.warp(to_view(c.b));
-        let r = c.r * (wa + wb) * 0.5;
+        let (a, b) = (to_view(c.a), to_view(c.b));
         track(a[2].min(b[2]) - c.r, a[2].max(b[2]) + c.r);
+        if !cam.clears(a, c.r) || !cam.clears(b, c.r) {
+            continue;
+        }
+        let ((a, wa), (b, wb)) = (cam.warp(a), cam.warp(b));
+        let r = c.r * (wa + wb) * 0.5;
         let Some(rows) = grid.capsule_rows(a, b, r) else {
             continue;
         };
@@ -3268,11 +3353,12 @@ pub fn render_cpu(
         }
     }
     for (k, tri) in scene.tris.iter().enumerate() {
-        let v = tri.p.map(|p| cam.warp(to_view(p)).0);
+        let v = tri.p.map(to_view);
         track(
             v[0][2].min(v[1][2]).min(v[2][2]),
             v[0][2].max(v[1][2]).max(v[2][2]),
         );
+        let v = v.map(|v| cam.warp(v).0);
         let top = cy - v[0][1].max(v[1][1]).max(v[2][1]) * scale;
         let bottom = cy - v[0][1].min(v[1][1]).min(v[2][1]) * scale;
         let y0 = top.floor().max(0.0) as usize;
@@ -3343,9 +3429,9 @@ pub fn render_cpu(
 
     let span = (zmax - zmin).max(1e-3);
     finish(
-        &mut color, &depth, width, height, page, style, zmin, span, scale, true, 1,
+        &mut color, &depth, width, height, page, style, cam, zmin, span, scale, true, 1,
     );
-    let fog_strength = style.fog();
+    let wash = Wash::new(cam, style, zmin, span);
 
     // -- translucent atoms and bonds ----------------------------------------
     // Painter's order, farthest first, each blended where it is in front of
@@ -3368,19 +3454,8 @@ pub fn render_cpu(
                         if z <= depth[idx] || z > near || z < far {
                             return;
                         }
-                        let mut c = shade(n, base, style);
-                        let d = ((z - zmin) / span).clamp(0.0, 1.0);
-                        let fog = (1.0 - d) * fog_strength;
-                        for k in 0..3 {
-                            c[k] += (page[k] - c[k]) * fog;
-                        }
-                        let (c, alpha) = match (edge, style) {
-                            (true, Style::Illustrative | Style::Flat) => {
-                                ([0.07, 0.07, 0.09], alpha.max(0.45))
-                            }
-                            (true, Style::Soft) => (c.map(|x| x * 0.8), alpha),
-                            _ => (c, alpha),
-                        };
+                        let c = shade(n, base, style);
+                        let (c, alpha) = wash.glass(c, alpha, edge, cam.unwarp(z), page);
                         // The card clamps what it blends in to eight bits.
                         let o = idx * 3;
                         for k in 0..3 {
@@ -3411,10 +3486,78 @@ pub fn render_cpu(
     to_bgra(&color, width, height)
 }
 
-/// What follows the drawing, over its colour and depth: the fog, the studio
-/// style's shadow where atoms crowd together if `crowding`, and the outline,
-/// as wide as `ss` frames' worth. `zmin` and `span` are the depths the scene
-/// runs over, `scale` pixels to the ångström.
+/// The ink lines are drawn in.
+const INK: [f32; 3] = [0.07, 0.07, 0.09];
+
+/// How far things are washed out towards the page with depth: by the haze
+/// where the camera has one, else by the style's fog, over the depths the
+/// scene runs over.
+pub(crate) struct Wash<'a> {
+    cam: &'a Camera,
+    style: Style,
+    fog: f32,
+    zmin: f32,
+    span: f32,
+}
+
+impl<'a> Wash<'a> {
+    pub(crate) fn new(cam: &'a Camera, style: Style, zmin: f32, span: f32) -> Self {
+        Wash {
+            cam,
+            style,
+            fog: style.fog(),
+            zmin,
+            span,
+        }
+    }
+
+    /// How far, at depth `z` in view space.
+    fn at(&self, z: f32) -> f32 {
+        if self.cam.haze.is_some() {
+            return self.cam.haze_at(z);
+        }
+        let d = ((z - self.zmin) / self.span).clamp(0.0, 1.0);
+        (1.0 - d) * self.fog
+    }
+
+    /// A see-through surface's colour and opacity: washed, with an ink rim
+    /// on a sphere in the inked styles so it still reads as drawn.
+    pub(crate) fn glass(
+        &self,
+        mut c: [f32; 3],
+        alpha: f32,
+        edge: bool,
+        z: f32,
+        page: [f32; 3],
+    ) -> ([f32; 3], f32) {
+        let wash = self.at(z);
+        for k in 0..3 {
+            c[k] += (page[k] - c[k]) * wash;
+        }
+        // Haze lies over the rim as over the rest; fog leaves it.
+        let haze = self.cam.haze_at(z);
+        match (edge, self.style) {
+            (true, Style::Illustrative | Style::Flat) => (mix(INK, page, haze), alpha.max(0.45)),
+            (true, Style::Soft) => (c.map(|x| x * through(0.8, haze)), alpha),
+            _ => (c, alpha),
+        }
+    }
+}
+
+/// How much a shade that leaves `k` of the light darkens seen through `haze`.
+fn through(k: f32, haze: f32) -> f32 {
+    if haze > 0.0 {
+        k + (1.0 - k) * haze
+    } else {
+        k
+    }
+}
+
+/// What follows the drawing, over its colour and its depth as `cam` warps
+/// it: the fog, the studio style's shadow where atoms crowd together if
+/// `crowding`, and the outline, as wide as `ss` frames' worth. `zmin` and
+/// `span` are the depths the scene runs over, `scale` pixels to the
+/// ångström.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     color: &mut [f32],
@@ -3423,6 +3566,7 @@ pub(crate) fn finish(
     height: usize,
     page: [f32; 3],
     style: Style,
+    cam: &Camera,
     zmin: f32,
     span: f32,
     scale: f32,
@@ -3431,17 +3575,26 @@ pub(crate) fn finish(
 ) {
     use rayon::prelude::*;
     let n = width * height;
+    // Crowding is judged as drawn, everything else by the depths things
+    // really lie at.
+    let warped = depth;
+    let unwarped: Vec<f32>;
+    let depth = if cam.lens().is_some() {
+        unwarped = warped.par_iter().map(|&z| cam.unwarp(z)).collect();
+        &unwarped
+    } else {
+        warped
+    };
+    let wash = Wash::new(cam, style, zmin, span);
     // Depth cue: wash distant geometry toward the paper. A drawn figure does
     // not fade with distance, so the outlines carry the depth instead.
-    let fog_strength = style.fog();
-    if fog_strength > 0.0 {
+    if style.fog() > 0.0 || cam.haze.is_some() {
         color
             .par_chunks_mut(3)
             .zip(depth)
             .filter(|(_, z)| **z != f32::NEG_INFINITY)
             .for_each(|(c, z)| {
-                let d = ((z - zmin) / span).clamp(0.0, 1.0);
-                let fog = (1.0 - d) * fog_strength;
+                let fog = wash.at(*z);
                 for k in 0..3 {
                     c[k] += (page[k] - c[k]) * fog;
                 }
@@ -3457,7 +3610,7 @@ pub(crate) fn finish(
             .enumerate()
             .for_each(|(y, row)| {
                 for x in 0..width {
-                    let z = depth[y * width + x];
+                    let z = warped[y * width + x];
                     if z == f32::NEG_INFINITY {
                         continue;
                     }
@@ -3468,12 +3621,13 @@ pub(crate) fn finish(
                         if qx < 0 || qy < 0 || qx >= width as i32 || qy >= height as i32 {
                             continue;
                         }
-                        let nz = depth[qy as usize * width + qx as usize];
+                        let nz = warped[qy as usize * width + qx as usize];
                         if nz != f32::NEG_INFINITY {
                             occ += occluding(nz - z, reach);
                         }
                     }
                     let k = 1.0 - AO_STRENGTH * occ / AO.len() as f32;
+                    let k = through(k, cam.haze_at(depth[y * width + x]));
                     // The card keeps colour in eight bits, so a highlight is
                     // white before it is shaded; shaded here the same way.
                     for c in &mut row[x * 3..x * 3 + 3] {
@@ -3517,6 +3671,7 @@ pub(crate) fn finish(
                         } else {
                             continue;
                         };
+                        let k = through(k, cam.haze_at(z));
                         for i in 0..3 {
                             row[x * 3 + i] = src[idx * 3 + i] * k;
                         }
@@ -3524,7 +3679,6 @@ pub(crate) fn finish(
                 });
         }
         Style::Illustrative | Style::Flat => {
-            const INK: [f32; 3] = [0.07, 0.07, 0.09];
             let mut edge = vec![false; n];
             edge.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
                 for (x, e) in row.iter_mut().enumerate() {
@@ -3551,6 +3705,7 @@ pub(crate) fn finish(
             // Traced `ss` times over each way, the line is as many times
             // wider, to be averaged back to the same weight.
             let weight = (width.min(height) / ss / 700).max(1) * ss;
+            let first = cam.haze.is_some().then(|| edge.clone());
             for _ in 1..weight {
                 let src = edge.clone();
                 edge.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
@@ -3569,8 +3724,35 @@ pub(crate) fn finish(
             color
                 .par_chunks_mut(3)
                 .zip(&edge)
-                .filter(|(_, e)| **e)
-                .for_each(|(c, _)| c.copy_from_slice(&INK));
+                .enumerate()
+                .filter(|(_, (_, e))| **e)
+                .for_each(|(idx, (c, _))| {
+                    let Some(first) = &first else {
+                        return c.copy_from_slice(&INK);
+                    };
+                    // Through haze a line is as faint as the nearest thing
+                    // along it.
+                    let (x, y) = ((idx % width) as i32, (idx / width) as i32);
+                    let w = weight as i32 - 1;
+                    let mut nearest = f32::NEG_INFINITY;
+                    for dy in -w..=w {
+                        for dx in dy.abs() - w..=w - dy.abs() {
+                            let (qx, qy) = (x + dx, y + dy);
+                            if qx < 0 || qy < 0 || qx >= width as i32 || qy >= height as i32 {
+                                continue;
+                            }
+                            let (qx, qy) = (qx as usize, qy as usize);
+                            let q = qy * width + qx;
+                            if first[q] {
+                                nearest = neighbours(q, qx, qy, width, height)
+                                    .into_iter()
+                                    .flatten()
+                                    .fold(nearest.max(depth[q]), |m, nb| m.max(depth[nb]));
+                            }
+                        }
+                    }
+                    c.copy_from_slice(&mix(INK, page, cam.haze_at(nearest)));
+                });
         }
         Style::Studio => {}
     }
@@ -3893,6 +4075,8 @@ mod tests {
             radius: 10.0,
             perspective: false,
             slab: None,
+            near: 0.0,
+            haze: None,
         };
         cam.roll(std::f32::consts::FRAC_PI_2);
         // What was to the right now points down the screen (view y is up).
@@ -4370,6 +4554,8 @@ mod tests {
             radius: 10.0,
             perspective: false,
             slab: None,
+            near: 0.0,
+            haze: None,
         };
         for d in [
             [1.0, 0.0, 0.0],
@@ -4863,6 +5049,8 @@ mod tests {
             radius: 10.0,
             perspective: false,
             slab: None,
+            near: 0.0,
+            haze: None,
         };
         let mut b = a;
         b.rotate(1.2, -0.7);
@@ -4973,6 +5161,8 @@ mod tests {
             radius: 2.0,
             perspective: false,
             slab: None,
+            near: 0.0,
+            haze: None,
         };
         let draw = |spheres: Vec<Sphere>| {
             let scene = Scene {
@@ -5384,6 +5574,245 @@ mod gallery {
                     frac * 100.0
                 );
             }
+        }
+    }
+
+    /// Cameras that go in among the atoms, with haze and without.
+    fn inside(s: &Structure) -> Vec<Camera> {
+        let far = Camera::frame(s);
+        let [eye, look] = [s.atoms[40].pos, s.atoms[200].pos];
+        let mut near = far;
+        near.perspective = true;
+        near.near = 2.5;
+        near.rotate(0.7, 0.4);
+        near.center = look;
+        near.radius = dot(sub(look, eye), sub(look, eye)).sqrt() / Camera::EYE;
+        near.zoom = 1.1 / Camera::EYE / (30.0f32).to_radians().tan();
+        let haze = Some(Haze {
+            from: 6.0,
+            to: 40.0,
+            strength: 0.85,
+        });
+        vec![
+            Camera { haze, ..near },
+            near,
+            Camera {
+                haze: Some(Haze {
+                    from: far.radius * 2.2,
+                    to: far.radius * 4.0,
+                    strength: 0.9,
+                }),
+                ..far
+            },
+            Camera {
+                slab: Some([2.0, -9.0]),
+                haze,
+                ..near
+            },
+        ]
+    }
+
+    fn crambin() -> Structure {
+        crate::formats::load_bytes(
+            "1crn.pdb.gz",
+            include_bytes!("../samples/1crn.pdb.gz").to_vec(),
+        )
+        .unwrap()
+    }
+
+    fn differing(a: &Frame, b: &Frame) -> f32 {
+        let off = a
+            .bgra
+            .chunks_exact(4)
+            .zip(b.bgra.chunks_exact(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 6))
+            .count();
+        off as f32 / (a.width * a.height) as f32
+    }
+
+    #[test]
+    fn gpu_matches_cpu_among_the_atoms_and_through_haze() {
+        let Some(gpu) = crate::gpu::get() else {
+            eprintln!("no GPU here; skipped");
+            return;
+        };
+        let s = crambin();
+        let mut glass = Appearance::default();
+        let see_through = Look {
+            alpha: 0.4,
+            ..Look::default()
+        };
+        glass.set(Species::Element(8), see_through);
+        for repr in [Repr::Cartoon, Repr::BallAndStick, Repr::Spacefill] {
+            for style in Style::ALL {
+                let scene = build_scene(
+                    &s,
+                    repr,
+                    Coloring::Chain,
+                    1.0,
+                    style,
+                    Palette::Spectrum,
+                    false,
+                    false,
+                    &glass,
+                )
+                .stamp();
+                for (i, cam) in inside(&s).iter().enumerate() {
+                    // One, two and three pixels of ink.
+                    for (w, h) in [(640, 480), (1440, 1410), (2200, 2110)] {
+                        if w > 640 && (style != Style::Illustrative || i > 0) {
+                            continue;
+                        }
+                        let page = [0.97, 0.96, 0.94];
+                        let cpu = render_cpu(&scene, cam, w, h, page, style);
+                        let gpu = gpu.render(&scene, cam, w, h, page, style).unwrap();
+                        let off = differing(&cpu, &gpu);
+                        assert!(
+                            off < 0.01,
+                            "{repr:?} {style:?} camera {i} at {w}: {:.2}% of pixels differ",
+                            off * 100.0
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_camera_among_the_atoms_sees_as_a_pinhole_does() {
+        let s = crambin();
+        let cam = inside(&s)[1];
+        let (w, h) = (800.0f32, 600.0f32);
+        let scale = w.min(h) / (2.2 * cam.radius) * cam.zoom;
+        // Sixty degrees across the shorter side, by the way it was made.
+        let focal = h * 0.5 / 30f32.to_radians().tan();
+        let mut last: Option<(f32, f32)> = None;
+        for z in [-300.0f32, -60.0, -8.0, 0.0, 5.0, cam.eye() - 3.0] {
+            let v = [1.5, -0.7, z];
+            let ahead = cam.eye() - z;
+            let (p, k) = cam.warp(v);
+            for (got, want) in [
+                (p[0] * scale, v[0] / ahead * focal),
+                (p[1] * scale, v[1] / ahead * focal),
+                (1.7 * k * scale, 1.7 / ahead * focal),
+            ] {
+                assert!((got - want).abs() < want.abs() * 1e-4, "{got} for {want}");
+            }
+            assert!((cam.unwarp(p[2]) - z).abs() < 1e-3 * z.abs().max(1.0));
+            // Nearer is always drawn nearer, and depth grows as size does.
+            if let Some((z0, d0)) = last {
+                assert!(p[2] > d0 && z > z0);
+            }
+            last = Some((z, p[2]));
+            let slope = (cam.warp([0.0, 0.0, z + 0.05]).0[2] - p[2]) / 0.05;
+            assert!((slope / k - 1.0).abs() < 0.05, "{slope} for {k}");
+        }
+    }
+
+    #[test]
+    fn no_atom_is_cut_open_in_front_of_the_eye() {
+        // A ball every way round the eye, from far off to over it.
+        let mut cam = Camera {
+            orientation: Camera::home(),
+            zoom: 1.0,
+            pan: [0.0; 2],
+            center: [0.0; 3],
+            radius: 5.0,
+            perspective: true,
+            slab: None,
+            near: 2.0,
+            haze: None,
+        };
+        cam.orientation = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let at = |z: f32| {
+            let scene = Scene {
+                spheres: vec![Sphere {
+                    c: [0.0, 0.0, z],
+                    r: 1.5,
+                    color: [1.0, 0.0, 0.0],
+                    alpha: 1.0,
+                }],
+                ..Scene::default()
+            }
+            .stamp();
+            let frames = [
+                render_cpu(&scene, &cam, 64, 64, [1.0; 3], Style::Soft),
+                render(&scene, &cam, 64, 64, [1.0; 3], Style::Soft),
+                crate::trace::trace(&scene, &cam, 64, 64, Style::Soft, &Default::default())
+                    .unwrap()
+                    .develop([1.0; 3]),
+            ];
+            frames.map(|f| f.bgra[(32 * 64 + 32) * 4..][..3] != [255; 3])
+        };
+        // The eye is at 15: the ball's front must be 2 short of it.
+        assert_eq!(at(11.4), [true; 3]);
+        assert_eq!(at(11.6), [false; 3]);
+        assert_eq!(at(15.0), [false; 3]);
+        assert_eq!(at(40.0), [false; 3]);
+    }
+
+    #[test]
+    fn haze_washes_by_the_distance_from_the_eye() {
+        let cam = Camera {
+            haze: Some(Haze {
+                from: 10.0,
+                to: 30.0,
+                strength: 0.8,
+            }),
+            ..inside(&crambin())[1]
+        };
+        let at = |away: f32| cam.haze_at(cam.eye() - away);
+        for (away, want) in [
+            (3.0, 0.0),
+            (10.0, 0.0),
+            (15.0, 0.125),
+            (20.0, 0.4),
+            (30.0, 0.8),
+        ] {
+            assert!((at(away) - want).abs() < 1e-4, "{away}: {}", at(away));
+        }
+        assert_eq!(at(500.0), 0.8);
+    }
+
+    /// What the traced picture of a camera among the atoms covers is what the
+    /// viewport's covers.
+    #[test]
+    fn tracing_among_the_atoms_matches_the_viewport_in_outline() {
+        let s = crambin();
+        let scene = build_scene(
+            &s,
+            Repr::Cartoon,
+            Coloring::Chain,
+            1.0,
+            Style::Studio,
+            Palette::Spectrum,
+            false,
+            false,
+            &Appearance::default(),
+        )
+        .stamp();
+        for cam in &inside(&s)[..2] {
+            let page = [0.0, 1.0, 0.0];
+            let drawn = render_cpu(&scene, cam, 240, 180, page, Style::Studio);
+            let traced = crate::trace::trace_on(
+                &scene,
+                cam,
+                240,
+                180,
+                Style::Studio,
+                &Default::default(),
+                false,
+            )
+            .unwrap()
+            .develop(page);
+            let bare = |p: &[u8]| p[1] > 250 && p[0] < 5 && p[2] < 5;
+            let off = drawn
+                .bgra
+                .chunks_exact(4)
+                .zip(traced.bgra.chunks_exact(4))
+                .filter(|(a, b)| bare(a) != bare(b))
+                .count();
+            assert!(off < 240 * 180 / 25, "{off} pixels");
         }
     }
 

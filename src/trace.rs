@@ -710,6 +710,7 @@ pub struct Traced {
     depth: Vec<f32>,
     glass: Bvh,
     style: Style,
+    cam: Camera,
     cx: f32,
     cy: f32,
     scale: f32,
@@ -819,7 +820,11 @@ pub fn trace_on(
         if s.alpha <= 0.0 || s.r <= 0.0 {
             continue;
         }
-        let (c, k) = cam.warp(to_view(s.c));
+        let v = to_view(s.c);
+        if !cam.clears(v, s.r) {
+            continue;
+        }
+        let (c, k) = cam.warp(v);
         let p = Prim {
             shape: Shape::Sphere(c, s.r * k),
             ca: s.color,
@@ -836,8 +841,11 @@ pub fn trace_on(
         if c.alpha <= 0.0 {
             continue;
         }
-        let (a, ka) = cam.warp(to_view(c.a));
-        let (b, kb) = cam.warp(to_view(c.b));
+        let (a, b) = (to_view(c.a), to_view(c.b));
+        if !cam.clears(a, c.r) || !cam.clears(b, c.r) {
+            continue;
+        }
+        let ((a, ka), (b, kb)) = (cam.warp(a), cam.warp(b));
         let p = Prim {
             shape: Shape::Capsule(a, b, c.r * (ka + kb) * 0.5),
             ca: c.ca,
@@ -866,6 +874,11 @@ pub fn trace_on(
         zmin = zmin.min(lo[2]);
         zmax = zmax.max(hi[2]);
     }
+    let front = cam.depths().0;
+    let (zmin, zmax) = match cam.lens() {
+        Some(_) => (cam.unwarp(zmin.min(front)), cam.unwarp(zmax.min(front))),
+        None => (zmin, zmax),
+    };
     let span = (zmax - zmin).max(1e-3);
 
     // How far a point looks for what shuts it in: a share of the whole, but
@@ -1007,6 +1020,7 @@ pub fn trace_on(
         depth,
         glass,
         style,
+        cam: *cam,
         cx,
         cy,
         scale,
@@ -1036,6 +1050,7 @@ impl Traced {
             h,
             page,
             style,
+            &self.cam,
             self.zmin,
             self.span,
             self.scale,
@@ -1044,7 +1059,7 @@ impl Traced {
         );
 
         if !self.glass.prims.is_empty() {
-            let fog = style.fog();
+            let wash = render::Wash::new(&self.cam, style, self.zmin, self.span);
             let rim = ((w.min(h) / ss / 700).max(1) * ss) as f32 + 0.5;
             let inv = 1.0 / self.scale;
             color
@@ -1082,19 +1097,8 @@ impl Traced {
                         layers.sort_by(|a, b| a.0.total_cmp(&b.0));
                         let out = &mut row[px * 3..px * 3 + 3];
                         for &(z, n, base, alpha, edge) in layers.iter() {
-                            let mut c = render::shade_lit(n, base, style, 1.0, 1.0);
-                            let d = ((z - self.zmin) / self.span).clamp(0.0, 1.0);
-                            let wash = (1.0 - d) * fog;
-                            for k in 0..3 {
-                                c[k] += (page[k] - c[k]) * wash;
-                            }
-                            let (c, alpha) = match (edge, style) {
-                                (true, Style::Illustrative | Style::Flat) => {
-                                    ([0.07, 0.07, 0.09], alpha.max(0.45))
-                                }
-                                (true, Style::Soft) => (c.map(|x| x * 0.8), alpha),
-                                _ => (c, alpha),
-                            };
+                            let c = render::shade_lit(n, base, style, 1.0, 1.0);
+                            let (c, alpha) = wash.glass(c, alpha, edge, self.cam.unwarp(z), page);
                             for k in 0..3 {
                                 out[k] = c[k].min(1.0) * alpha + out[k] * (1.0 - alpha);
                             }
@@ -1181,6 +1185,8 @@ mod tests {
             radius: 3.0,
             perspective: false,
             slab: None,
+            near: 0.0,
+            haze: None,
         };
         let page = [1.0; 3];
         let traced = render(
@@ -1279,6 +1285,8 @@ mod tests {
             radius: 3.0,
             perspective: false,
             slab: None,
+            near: 0.0,
+            haze: None,
         };
         for style in Style::ALL {
             let page = [0.97, 0.96, 0.94];

@@ -763,6 +763,10 @@ fn step(tool: &str, args: &Value) -> String {
             Some(topic) => format!("Read the guide on {topic}"),
             None => "Read the guide".into(),
         },
+        "run_scene" => match args["path"].as_str() {
+            Some(path) => format!("Play the scene {path}"),
+            None => "Play a scene".into(),
+        },
         "describe" => "Look at what is open".into(),
         "picture" => "Look at the view".into(),
         "list_commands" => "Look up the commands".into(),

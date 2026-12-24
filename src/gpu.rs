@@ -48,6 +48,8 @@ struct Uniforms {
     depth: [f32; 4],
     page: [f32; 4],
     params: [f32; 4],
+    lens: [f32; 4],
+    haze: [f32; 4],
 }
 
 const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -388,9 +390,10 @@ impl Gpu {
                 + m[2][2] * (p[2] - cam.center[2])
         };
         let (mut zmin, mut zmax) = (f32::MAX, f32::MIN);
+        let front = cam.lens().map_or(f32::INFINITY, |eye| eye - cam.near);
         let mut track = |lo: f32, hi: f32| {
-            zmin = zmin.min(lo);
-            zmax = zmax.max(hi);
+            zmin = zmin.min(lo.min(front));
+            zmax = zmax.max(hi.min(front));
         };
         for s in &scene.spheres {
             if s.alpha > 0.0 && s.r > 0.0 {
@@ -416,6 +419,13 @@ impl Gpu {
         let span = (zmax - zmin).max(1e-3);
 
         let (near, far) = cam.depths();
+        // The same as drawn, for the depth buffer.
+        let (top, range) = if cam.lens().is_some() {
+            let at = |z: f32| cam.warp([0.0, 0.0, z]).0[2];
+            (at(zmax) + 1.0, at(zmax) - at(zmin) + 2.0)
+        } else {
+            (zmax + 1.0, span + 2.0)
+        };
         let weight = (width.min(height) / 700).max(1);
         // Lines of one or two pixels are found by the ink pass itself.
         let fused = weight <= 2;
@@ -444,7 +454,7 @@ impl Gpu {
                 fused as u32 as f32,
                 crate::render::ao_radius(width, height),
             ],
-            depth: [zmax + 1.0, span + 2.0, zmin, span],
+            depth: [top, range, zmin, span],
             page: [page[0], page[1], page[2], style.fog()],
             params: [
                 (span * 0.012).max(0.45),
@@ -452,6 +462,16 @@ impl Gpu {
                 weight as f32 + 0.5,
                 weight as f32,
             ],
+            lens: [cam.lens().unwrap_or(0.0), cam.near, 0.0, 0.0],
+            haze: match cam.haze {
+                Some(h) => [
+                    cam.eye() - h.from,
+                    (h.to - h.from).max(1e-3),
+                    h.strength,
+                    1.0,
+                ],
+                None => [0.0, 1.0, 0.0, 0.0],
+            },
         };
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));

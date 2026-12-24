@@ -19,7 +19,7 @@ with what was left for later.
 | 9 | **More representations.** Lines (fast for huge systems), hydrogen bonds drawn as dashes, bonds recomputed each frame, coordination polyhedra for crystals. | Polyhedra and per-frame bonds matter for materials; lines for scale. | S–M |
 | 10 | **Structure identification.** Common neighbour analysis (and adaptive), polyhedral template matching, Voronoi, Wigner–Seitz defects. | Core for metals and crystals, but a narrower audience. Dislocation analysis (DXA) and grain segmentation after. | L |
 | 11 | **Vector glyphs.** Arrows for velocities, forces, dipoles, displacements. | Cheap once 1 exists. | S |
-| 12 | **Scripting.** A real language behind the console (Python or Rhai): variables, loops, per-frame callbacks, and a headless batch mode. | Power users and reproducible figures; the console commands are the API to wrap. | M–L |
+| 12 | **Scripting.** *Scenes are done: camera moves, looks and films in a small Python-style language ([scenes.md](scenes.md)).* Left: opening and analysing from a script, per-frame callbacks, and a headless batch mode. | Power users and reproducible figures; the console commands are the API to wrap. | M–L |
 | 13 | **Meshes from atoms.** Alpha-shape surfaces around material (OVITO's construct surface mesh), and pore and cavity surfaces. | Specialised. | M |
 
 Out of scope for a viewer: building systems (psfgen, solvate, ionize,

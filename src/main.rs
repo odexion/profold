@@ -29,6 +29,7 @@ mod plugins;
 mod protein;
 mod render;
 mod samples;
+mod script;
 mod search;
 mod select;
 mod settings;
@@ -74,6 +75,7 @@ fn main() {
             set_dock_icon();
             theme::add_fonts(cx);
             ui::input::bind_keys(cx);
+            ui::code::bind_keys(cx);
             ui::workspace::bind_keys(cx);
             // Closing the window quits, except on a Mac, where the app stays in
             // the Dock as Mac apps do.

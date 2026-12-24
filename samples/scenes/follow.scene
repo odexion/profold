@@ -1,0 +1,11 @@
+# Rides along the first chain, end to end, through haze.
+reset()
+chain = chains("protein")[0]
+long = count(f"protein and chain {chain}", of="residues")
+
+show("cartoon", "color rainbow")
+fov(60)
+haze(20, 90)
+motion_blur(shutter=0.5, samples=8)
+caption(f"Chain {chain}, {long} residues", seconds=3)
+follow(f"protein and chain {chain}", seconds=clamp(long / 12, 5, 30))

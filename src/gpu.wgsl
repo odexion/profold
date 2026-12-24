@@ -19,6 +19,11 @@ struct U {
     page: vec4f,
     // jump, style (0 soft, 1 illustrative, 2 flat, 3 studio), rim, line weight
     params: vec4f,
+    // for a camera among the atoms, how far the eye stands from the centre
+    // (0 for any other) and how near it things are drawn
+    lens: vec4f,
+    // depth the haze begins at, depth over which it thickens, strength, on
+    haze: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -45,8 +50,52 @@ fn warp(v: vec3f) -> vec4f {
     if u.view.w <= 0.0 {
         return vec4f(v, 1.0);
     }
+    if u.lens.x > 0.0 {
+        let near = u.lens.x / max(u.lens.x - v.z, u.lens.y * 0.25);
+        return vec4f(v.xy * near, u.lens.x * log(near), near);
+    }
     let k = 1.0 / max(1.0 - v.z * u.view.w, 0.2);
     return vec4f(v.xy * k, v.z, k);
+}
+
+// The depth in view space of something drawn at depth z, as Camera::unwarp.
+fn unwarp(z: f32) -> f32 {
+    if u.lens.x > 0.0 {
+        return u.lens.x - u.lens.x * exp(-z / u.lens.x);
+    }
+    return z;
+}
+
+// Whether a ball about v is far enough from the eye to be drawn.
+fn clears(v: vec3f, r: f32) -> bool {
+    return u.lens.x <= 0.0 || u.lens.x - v.z - r >= u.lens.y;
+}
+
+// How far the haze has taken what lies at a depth in view space.
+fn haze_at(z: f32) -> f32 {
+    if u.haze.w < 0.5 {
+        return 0.0;
+    }
+    let t = clamp((u.haze.x - z) / u.haze.y, 0.0, 1.0);
+    return u.haze.z * t * t * (3.0 - 2.0 * t);
+}
+
+// A colour at a depth in view space, washed out to the page: by the haze, or
+// else by the style's fog.
+fn washed(c: vec3f, z: f32) -> vec3f {
+    if u.haze.w > 0.5 {
+        return c + (u.page.rgb - c) * haze_at(z);
+    }
+    let d = clamp((z - u.depth.z) / u.depth.w, 0.0, 1.0);
+    return c + (u.page.rgb - c) * (1.0 - d) * u.page.w;
+}
+
+// How much a shade that leaves k of the light darkens seen through haze.
+fn through(k: f32, haze: f32) -> f32 {
+    if haze > 0.0 {
+        return k + (1.0 - k) * haze;
+    }
+    return k;
 }
 
 // Whether a depth lies outside the slab.
@@ -180,11 +229,16 @@ struct Outline {
     perp: vec2f,
     // The radius as drawn.
     r: f32,
+    // Whether it is drawn at all, or too near the eye.
+    ok: bool,
 }
 
 fn outline(ar: vec4f, bk: vec4f) -> Outline {
-    let wa = warp(to_view(ar.xyz));
-    let wb = warp(to_view(bk.xyz));
+    let va = to_view(ar.xyz);
+    let vb = to_view(bk.xyz);
+    let ok = clears(va, ar.w) && (bk.w < 0.5 || clears(vb, ar.w));
+    let wa = warp(va);
+    let wb = warp(vb);
     let a = wa.xyz;
     let b = wb.xyz;
     // A sphere's second end is its first.
@@ -198,13 +252,17 @@ fn outline(ar: vec4f, bk: vec4f) -> Outline {
     if len > 1e-6 {
         dir = d / len;
     }
-    return Outline(a, b, dir, vec2f(-dir.y, dir.x), ar.w * k);
+    return Outline(a, b, dir, vec2f(-dir.y, dir.x), ar.w * k, ok);
 }
 
 fn impostor(o: Outline, xy: vec2f, ar: vec4f, bk: vec4f, ca: vec4f, cb: vec4f) -> ImpOut {
     var out: ImpOut;
     out.pos = clip(vec3f(xy, 0.0));
     out.pos.z = 0.5;
+    if !o.ok {
+        // Beyond the far plane, every corner of it: nothing is drawn.
+        out.pos = vec4f(0.0, 0.0, 2.0, 1.0);
+    }
     out.a = vec4f(o.a, o.r);
     out.b = vec4f(o.b, bk.w);
     out.ca = ca;
@@ -305,6 +363,14 @@ fn imp_fs(in: ImpOut) -> Opaque {
     return Opaque(vec4f(shade(h.n, base), 1.0), to_depth(h.z));
 }
 
+// Ink at a depth in view space, washed by the haze and never by fog.
+fn ink(z: f32) -> vec3f {
+    if u.haze.w < 0.5 {
+        return INK;
+    }
+    return mix(INK, u.page.rgb, haze_at(z));
+}
+
 struct Blended {
     @location(0) color: vec4f,
     @builtin(frag_depth) depth: f32,
@@ -319,17 +385,17 @@ fn glass_fs(in: ImpOut) -> Blended {
         discard;
     }
     var c = shade(h.n, mix(in.ca.rgb, in.cb.rgb, h.f));
-    let d = clamp((h.z - u.depth.z) / u.depth.w, 0.0, 1.0);
-    c += (u.page.rgb - c) * (1.0 - d) * u.page.w;
+    let z = unwarp(h.z);
+    c = washed(c, z);
     var alpha = in.ca.w;
     let sphere = in.b.w < 0.5;
     let inner = max(in.a.w * u.view.z - u.params.z, 0.0);
     let from_centre = length(view_xy(in.pos.xy) - in.a.xy) * u.view.z;
     if sphere && from_centre > inner {
         if soft() {
-            c *= 0.8;
+            c *= through(0.8, haze_at(z));
         } else if inked() {
-            c = INK;
+            c = ink(z);
             alpha = max(alpha, 0.45);
         }
     }
@@ -397,6 +463,15 @@ fn z_at(p: vec2i) -> f32 {
     if d >= 1.0 {
         return -3e38;
     }
+    return unwarp(u.depth.x - d * u.depth.y);
+}
+
+// The same as drawn.
+fn drawn_z_at(p: vec2i) -> f32 {
+    let d = textureLoad(depth_tex, p, 0);
+    if d >= 1.0 {
+        return -3e38;
+    }
     return u.depth.x - d * u.depth.y;
 }
 
@@ -442,6 +517,18 @@ fn crosses(z: f32, nz: f32) -> bool {
     return silhouette || overlap;
 }
 
+// The nearest of five depths, leaving out any outside the frame.
+fn nearest(z: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    var m = z;
+    let n = vec4f(a, b, c, d);
+    for (var i = 0; i < 4; i++) {
+        if n[i] != OUTSIDE {
+            m = max(m, n[i]);
+        }
+    }
+    return m;
+}
+
 fn edge4(z: f32, a: f32, b: f32, c: f32, d: f32) -> bool {
     return z != OUTSIDE && (crosses(z, a) || crosses(z, b) || crosses(z, c) || crosses(z, d));
 }
@@ -455,7 +542,8 @@ const AO = array<vec2f, 16>(
     vec2f(-0.7647, -0.4432), vec2f(0.8971, -0.1972), vec2f(-0.5475, 0.7788), vec2f(-0.1265, -0.9761),
 );
 
-fn occlusion(p: vec2i, z: f32) -> f32 {
+fn occlusion(p: vec2i) -> f32 {
+    let z = drawn_z_at(p);
     let radius = u.size.w;
     let reach = radius / u.view.z;
     var occ = 0.0;
@@ -464,7 +552,7 @@ fn occlusion(p: vec2i, z: f32) -> f32 {
         if !inside(q) {
             continue;
         }
-        let nz = z_at(q);
+        let nz = drawn_z_at(q);
         if nz < EMPTY {
             continue;
         }
@@ -486,36 +574,76 @@ fn post_fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     if inked() && u.size.z > 0.5 {
         // The pixel, its four neighbours, and for a two-pixel line theirs:
         // each depth read once, held in registers.
+        let hazy = u.haze.w > 0.5;
+        var line = -3e38;
         let c = z_at(p);
         let l = z_or_outside(p + vec2i(-1, 0));
         let r = z_or_outside(p + vec2i(1, 0));
         let t = z_or_outside(p + vec2i(0, -1));
         let b = z_or_outside(p + vec2i(0, 1));
         if edge4(c, l, r, t, b) {
-            return vec4f(INK, 1.0);
+            if !hazy {
+                return vec4f(INK, 1.0);
+            }
+            line = nearest(c, l, r, t, b);
         }
         if w == 1 {
             let tl = z_or_outside(p + vec2i(-1, -1));
             let tr = z_or_outside(p + vec2i(1, -1));
             let bl = z_or_outside(p + vec2i(-1, 1));
             let br = z_or_outside(p + vec2i(1, 1));
-            if edge4(l, z_or_outside(p + vec2i(-2, 0)), c, tl, bl)
-                || edge4(r, z_or_outside(p + vec2i(2, 0)), c, tr, br)
-                || edge4(t, z_or_outside(p + vec2i(0, -2)), c, tl, tr)
-                || edge4(b, z_or_outside(p + vec2i(0, 2)), c, bl, br) {
-                return vec4f(INK, 1.0);
+            let ll = z_or_outside(p + vec2i(-2, 0));
+            let rr = z_or_outside(p + vec2i(2, 0));
+            let tt = z_or_outside(p + vec2i(0, -2));
+            let bb = z_or_outside(p + vec2i(0, 2));
+            if !hazy {
+                if edge4(l, ll, c, tl, bl)
+                    || edge4(r, rr, c, tr, br)
+                    || edge4(t, tt, c, tl, tr)
+                    || edge4(b, bb, c, bl, br) {
+                    return vec4f(INK, 1.0);
+                }
+            } else {
+                // As faint as the nearest thing along the line.
+                if edge4(l, ll, c, tl, bl) {
+                    line = max(line, nearest(l, ll, c, tl, bl));
+                }
+                if edge4(r, rr, c, tr, br) {
+                    line = max(line, nearest(r, rr, c, tr, br));
+                }
+                if edge4(t, tt, c, tl, tr) {
+                    line = max(line, nearest(t, tt, c, tl, tr));
+                }
+                if edge4(b, bb, c, bl, br) {
+                    line = max(line, nearest(b, bb, c, bl, br));
+                }
             }
+        }
+        if line > EMPTY {
+            return vec4f(ink(line), 1.0);
         }
     } else if inked() {
         // The line, thickened to the frame's weight.
+        var line = -3e38;
         for (var dy = -w; dy <= w; dy++) {
             let reach = w - abs(dy);
             for (var dx = -reach; dx <= reach; dx++) {
                 let q = p + vec2i(dx, dy);
                 if inside(q) && textureLoad(edge_tex, q, 0).r > 0.5 {
-                    return vec4f(INK, 1.0);
+                    if u.haze.w < 0.5 {
+                        return vec4f(INK, 1.0);
+                    }
+                    line = max(line, z_at(q));
+                    for (var i = 0; i < 4; i++) {
+                        if inside(q + OFFSETS[i]) {
+                            line = max(line, z_at(q + OFFSETS[i]));
+                        }
+                    }
                 }
             }
+        }
+        if line > EMPTY {
+            return vec4f(ink(line), 1.0);
         }
     }
 
@@ -524,11 +652,11 @@ fn post_fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         return vec4f(u.page.rgb, 1.0);
     }
     var c = textureLoad(color_tex, p, 0).rgb;
-    let d = clamp((z - u.depth.z) / u.depth.w, 0.0, 1.0);
-    c += (u.page.rgb - c) * (1.0 - d) * u.page.w;
+    c = washed(c, z);
+    let haze = haze_at(z);
 
     if studio() {
-        c *= 1.0 - 0.7 * occlusion(p, z);
+        c *= through(1.0 - 0.7 * occlusion(p), haze);
     }
 
     if soft() {
@@ -547,9 +675,9 @@ fn post_fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
             }
         }
         if behind {
-            c *= 0.62;
+            c *= through(0.62, haze);
         } else if open {
-            c *= 0.80;
+            c *= through(0.80, haze);
         }
     }
     return vec4f(c, 1.0);

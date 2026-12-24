@@ -1,0 +1,13 @@
+# Once round, with a closer look on the way.
+reset()
+show("cartoon", "color chain")
+
+with together():
+    orbit(360, 10)
+    with sequence():
+        hold(3)
+        zoom(1.6, 2)
+        hold(1)
+        zoom(1 / 1.6, 2)
+
+hold(1)

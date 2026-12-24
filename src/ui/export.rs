@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{div, prelude::*, px, relative, Context, MouseButton, SharedString, Task};
 
+use super::scene::After;
 use super::{pill_keyed, spaced, swallow, swatch, Field, Pick, Viewer};
 use crate::movie::{
     self, Axis, Background, Corner, Format, Legend, Motion, Options, Place, Sample, Size, TextSize,
@@ -64,6 +65,8 @@ pub(super) struct Movie {
     task: Option<Task<()>>,
     recording: Option<Recording>,
     recorded: Option<Arc<Vec<Sample>>>,
+    /// The scene whose own frame rate the options have taken.
+    rated: Option<std::sync::Weak<crate::script::Timeline>>,
 }
 
 impl Drop for Movie {
@@ -214,10 +217,43 @@ impl Viewer {
         self.movie.previewing = false;
     }
 
-    /// Everything a film of what is on screen needs, drawn as the viewport
-    /// draws it, but at full detail.
-    fn movie_job(&self, o: &Options) -> Option<movie::Job> {
-        let s = self.structure.as_ref()?;
+    /// Everything a film of what is on screen needs, or of the scene that is
+    /// ready, drawn as the viewport draws it, but at full detail.
+    fn movie_job(&mut self, o: &Options) -> Option<movie::Job> {
+        let view = self.cache.borrow().size;
+        let count = self.frame_count();
+        let (look, scene, shots) = if o.motion == Motion::Scene {
+            let (look, scene) = self.scene_looks()?;
+            let shots = movie::plan_scene(o, &scene.timeline, view, count);
+            (look, Some(scene), shots)
+        } else {
+            let recorded = self.movie.recorded.as_deref().map(|v| v.as_slice());
+            let frame = self.structure.as_ref()?.frame;
+            let shots = movie::plan(o, &self.camera, frame, count, recorded);
+            (self.film_look(), None, shots)
+        };
+        Some(movie::Job {
+            structure: Structure::clone(self.structure.as_ref()?),
+            build: look.build,
+            style: look.style,
+            page: theme::view(),
+            view,
+            shots,
+            options: o.clone(),
+            legend: look.legend,
+            labels: look.labels,
+            scene,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn film_job(&mut self, o: &Options) -> Option<movie::Job> {
+        self.movie_job(o)
+    }
+
+    /// How things are shown now, for a film to show them so.
+    pub(super) fn film_look(&self) -> movie::Look {
+        let property = self.structure.as_ref().and_then(|s| s.prop_color);
         let (repr, coloring, style, palette, standard, cell) = (
             self.repr,
             self.coloring,
@@ -238,6 +274,16 @@ impl Viewer {
         // The volume's surface stands still through a film, built once.
         let iso = self.iso_drawn();
         let build = move |s: &Structure| -> Scene {
+            // A scene may colour by another property than the one shown.
+            let tinted;
+            let s = if s.prop_color == property {
+                s
+            } else {
+                let mut other = s.clone();
+                other.prop_color = property;
+                tinted = other;
+                &tinted
+            };
             let mut scene = Scene::default();
             if let Some(iso) = iso.as_ref().filter(|_| main) {
                 scene.merge((**iso).clone());
@@ -284,23 +330,24 @@ impl Viewer {
             }
             scene
         };
-        let recorded = self.movie.recorded.as_deref().map(|v| v.as_slice());
-        let shots = movie::plan(o, &self.camera, s.frame, self.frame_count(), recorded);
-        Some(movie::Job {
-            structure: Structure::clone(s),
+        movie::Look {
             build: Arc::new(build),
             style,
-            page: theme::view(),
-            view: self.cache.borrow().size,
-            shots,
-            options: o.clone(),
             legend: self.film_legend(),
             labels: self
                 .labels
                 .iter()
                 .map(|l| (l.atom, l.text.clone()))
                 .collect(),
-        })
+            measures: self
+                .measurements
+                .iter()
+                .filter_map(|m| {
+                    let s = self.shown(m.which)?;
+                    Some((m.clone(), (m.which > 0).then(|| s.clone())))
+                })
+                .collect(),
+        }
     }
 
     /// What the colours on screen mean, as the panel's key says it.
@@ -470,6 +517,13 @@ impl Viewer {
 
     /// How many frames the film would have, and how long it would run.
     pub(super) fn movie_length(&self, o: &Options) -> (usize, f32) {
+        if o.motion == Motion::Scene {
+            let view = self.cache.borrow().size;
+            let n = self.ready_timeline().map_or(0, |t| {
+                movie::plan_scene(o, &t, view, self.frame_count()).len()
+            });
+            return (n, n as f32 / o.fps.max(1) as f32);
+        }
         let (now, count) = (
             self.structure.as_ref().map(|s| s.frame).unwrap_or(0),
             self.frame_count(),
@@ -505,7 +559,47 @@ impl Viewer {
     /// the size it is shown, at the film's frame rate as far as drawing
     /// keeps up.
     fn preview_movie(&mut self, cx: &mut Context<Self>) {
-        let Some(job) = self.movie_job(&self.options()) else {
+        let o = self.options();
+        if o.motion == Motion::Scene {
+            match self.scene_text(&o) {
+                Ok(text) if self.scene_ready(&text) => {}
+                Ok(text) => return self.run_scene(text, After::Preview, false, cx),
+                Err(_) => return self.movie_unready(cx),
+            }
+        }
+        self.film_again(cx);
+    }
+
+    /// The scene to be filmed cannot be: nothing is on its way.
+    pub(super) fn movie_unready(&mut self, cx: &mut Context<Self>) {
+        self.stop_preview();
+        self.movie.shown = None;
+        self.movie.kept.clear();
+        cx.notify();
+    }
+
+    /// The rate the script asks for, once for each time it has run: in the
+    /// dialog it can still be changed after.
+    fn take_rate(&mut self, o: &mut Options) {
+        let (Motion::Scene, Some(t)) = (o.motion, self.ready_timeline()) else {
+            return;
+        };
+        let known = self.movie.rated.as_ref().and_then(|r| r.upgrade());
+        if !known.is_some_and(|k| Arc::ptr_eq(&k, &t)) {
+            self.movie.rated = Some(Arc::downgrade(&t));
+            o.fps = t.fps.unwrap_or(o.fps);
+            self.movie.options = Some(o.clone());
+        }
+    }
+
+    /// Preview the film, its scene ready if it is of one.
+    pub(super) fn film_again(&mut self, cx: &mut Context<Self>) {
+        if !self.movie.open {
+            return;
+        }
+        let mut o = self.options();
+        self.take_rate(&mut o);
+        let Some(job) = self.movie_job(&o) else {
             return;
         };
         self.stop_preview();
@@ -574,6 +668,17 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Open the film dialog on the scene written.
+    pub(super) fn film_script(&mut self, cx: &mut Context<Self>) {
+        self.pause_scene();
+        self.movie.rated = None;
+        self.open_movie(cx);
+        self.change(cx, |o| {
+            o.motion = Motion::Scene;
+            o.scene = None;
+        });
+    }
+
     /// Ask where to, then make the film.
     fn choose_movie_path(&mut self, cx: &mut Context<Self>) {
         self.commit_edit(cx);
@@ -616,6 +721,30 @@ impl Viewer {
             self.error = Some("a film is already being made".into());
             cx.notify();
             return false;
+        }
+        let mut o = o;
+        if o.motion == Motion::Scene {
+            let text = match self.scene_text(&o) {
+                Ok(text) => text,
+                Err(e) => {
+                    self.error = Some(format!("{e:#}").into());
+                    cx.notify();
+                    return false;
+                }
+            };
+            if !self.scene_ready(&text) {
+                self.stop_preview();
+                self.run_scene(text, After::Film(path, o), true, cx);
+                return true;
+            }
+            // The dialog's own film, and not one asked for by a command.
+            if self.movie.open && self.movie.options.as_ref() == Some(&o) {
+                self.take_rate(&mut o);
+            }
+            if o.fps == 0 {
+                let own = self.ready_timeline().and_then(|t| t.fps);
+                o.fps = own.unwrap_or(Options::default().fps);
+            }
         }
         let Some(job) = self.movie_job(&o) else {
             return false;
@@ -965,7 +1094,8 @@ impl Viewer {
         let o = self.options();
         let frames = self.frame_count();
         let has_traj = frames > 1;
-        let traj = has_traj && o.trajectory && o.motion != Motion::Recorded;
+        let own = matches!(o.motion, Motion::Recorded | Motion::Scene);
+        let traj = has_traj && o.trajectory && !own;
         let ffmpeg = movie::ffmpeg().is_some();
         let (count, seconds) = self.movie_length(&o);
         let (w, h) = o.output_size(self.cache.borrow().size);
@@ -1033,8 +1163,20 @@ impl Viewer {
         if self.movie.recorded.is_some() {
             motions.push((Motion::Recorded, "Recorded path", true));
         }
+        if self.scenes.has_script() {
+            motions.push((Motion::Scene, "Scene", true));
+        }
         let camera_row = self
-            .choices("movie-motion", &motions, o.motion, |o, v| o.motion = v, cx)
+            .choices(
+                "movie-motion",
+                &motions,
+                o.motion,
+                |o, v| {
+                    o.motion = v;
+                    o.scene = None;
+                },
+                cx,
+            )
             .into_any_element();
         let turning = matches!(o.motion, Motion::Turn | Motion::Rock);
         let degrees = inline(vec![
@@ -1081,6 +1223,20 @@ impl Viewer {
                     clock(t)
                 ))
             });
+
+        let scene_note = (o.motion == Motion::Scene).then(|| {
+            match (&self.scenes.fault, self.ready_timeline()) {
+                (Some(f), _) => div()
+                    .text_size(px(10.))
+                    .text_color(theme::danger())
+                    .child(format!("The script stops at {f}")),
+                (None, Some(t)) => note(format!(
+                    "{} long, as its script says, trajectory and all",
+                    clock(t.length as f32)
+                )),
+                _ => note("Working out the script…".into()),
+            }
+        });
 
         // -- Frames
         let range = inline(vec![
@@ -1453,7 +1609,7 @@ impl Viewer {
             .flex_col()
             .gap(px(4.))
             .child(heading("Motion"))
-            .when(has_traj && o.motion != Motion::Recorded, |d| {
+            .when(has_traj && !own, |d| {
                 d.child(row(
                     "Trajectory",
                     self.switch(
@@ -1484,15 +1640,11 @@ impl Viewer {
                 ))
             })
             .children(recorded_note)
+            .children(scene_note)
             .child(row("", record))
-            .when(traj || o.motion == Motion::Recorded && has_traj, |d| {
-                d.child(heading("Frames"))
-            })
+            .when(traj || own && has_traj, |d| d.child(heading("Frames")))
             .children(traj.then(|| row("Range", range)))
-            .children(
-                (traj || o.motion == Motion::Recorded && has_traj)
-                    .then(|| row("Smoothing", smooth)),
-            )
+            .children((traj || own && has_traj).then(|| row("Smoothing", smooth)))
             .children(traj.then(|| row("", pingpong)))
             .child(row("Timing", timing))
             .child(heading("Image"))
@@ -1744,7 +1896,37 @@ impl Viewer {
             return Ok("the film dialog is open".into());
         };
         let path = PathBuf::from(file.trim_matches('"'));
-        let o = movie::parse_args(Options::default(), &path, args)?;
+        let mut o = movie::parse_args(Options::default(), &path, args)?;
+        let given = |key: &str| {
+            args.iter().any(|a| {
+                a.split('=')
+                    .next()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(key))
+            })
+        };
+        if o.motion == Motion::Scene {
+            if given("seconds") || given("length") {
+                anyhow::bail!("a scene is as long as its script says; seconds is not for it");
+            }
+            if self.structure.is_none() {
+                anyhow::bail!("nothing is open");
+            }
+            let text = self.scene_text(&o)?;
+            // 0 stands for the rate the script asks for.
+            if !given("fps") {
+                o.fps = 0;
+            }
+            let waits = !self.scene_ready(&text);
+            if !self.export_movie(path.clone(), o, cx) {
+                anyhow::bail!("could not start the film");
+            }
+            let when = if waits {
+                ", once its script has run"
+            } else {
+                ""
+            };
+            return Ok(format!("making {} of the scene{when}", path.display()));
+        }
         if o.motion == Motion::Recorded && self.movie.recorded.is_none() {
             anyhow::bail!("nothing has been recorded; use record, then record stop");
         }

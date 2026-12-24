@@ -27,7 +27,7 @@ struct Key {
     width: usize,
     height: usize,
     /// Camera parameters, compared bitwise.
-    cam: [u32; 15],
+    cam: [u32; 23],
     /// The scene's own stamp. Its address will not do: a freed scene's
     /// memory is reused, and a recoloured scene has the same number of
     /// primitives, so the old frame would be shown again.
@@ -36,6 +36,10 @@ struct Key {
 }
 
 fn key(scene: &Arc<Scene>, cam: &Camera, width: usize, height: usize, style: Style) -> Key {
+    // No haze at all is no strength of any.
+    let haze = cam
+        .haze
+        .map_or([0; 3], |h| [h.from, h.to, h.strength].map(f32::to_bits));
     Key {
         width,
         height,
@@ -53,6 +57,14 @@ fn key(scene: &Arc<Scene>, cam: &Camera, width: usize, height: usize, style: Sty
             cam.pan[0].to_bits(),
             cam.pan[1].to_bits(),
             cam.perspective as u32,
+            cam.center[0].to_bits(),
+            cam.center[1].to_bits(),
+            cam.center[2].to_bits(),
+            cam.radius.to_bits(),
+            cam.near.to_bits(),
+            haze[0],
+            haze[1],
+            haze[2],
             cam.slab.map_or(0, |s| s[0].to_bits()),
             cam.slab.map_or(0, |s| s[1].to_bits()),
         ],

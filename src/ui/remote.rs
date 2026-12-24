@@ -14,6 +14,7 @@ use gpui::{App, AsyncApp, Entity, WeakEntity, WindowHandle};
 use serde_json::{json, Value};
 
 use super::console::{overlay_words, HELP};
+use super::scene::{read_script, After};
 use super::{Mode, Place, Viewer};
 use crate::analysis::Plot;
 use crate::compare::Comparison;
@@ -115,7 +116,7 @@ async fn answer(
     let tool = job.ask["tool"].as_str().unwrap_or_default();
     let place = args["tab"].as_u64().map(|n| n as usize);
     match tool {
-        "run_command" | "save_files" => {
+        "run_command" | "save_files" | "run_scene" => {
             let new = args["new_tab"].as_bool().unwrap_or(false);
             let viewer = window.update(cx, |this, window, cx| -> Result<_> {
                 let typing = this.chat().read(cx).is_typed_in(window, cx);
@@ -148,6 +149,9 @@ async fn answer(
                 files: tool == "save_files",
                 overwrite: args["overwrite"].as_bool().unwrap_or(false),
             };
+            if tool == "run_scene" {
+                return run.scene(args, cx).await;
+            }
             let lines = args["commands"].as_array().into_iter().flatten();
             let lines: Vec<String> = lines
                 .filter_map(Value::as_str)
@@ -270,13 +274,31 @@ fn resolved(line: &str, cwd: Option<&Path>) -> (String, Option<PathBuf>) {
         "movie" | "film" => {
             let words = movie::words(rest);
             let path = whole(words[0].trim_matches('"'), cwd);
-            let line = format!("{verb} \"{}\" {}", path.display(), words[1..].join(" "));
+            let rest: Vec<String> = words[1..]
+                .iter()
+                .map(|w| match w.split_once('=') {
+                    // The script filmed is a file too.
+                    Some((k, v)) if k.eq_ignore_ascii_case("scene") && !v.is_empty() => {
+                        format!("{k}=\"{}\"", whole(v.trim_matches('"'), cwd).display())
+                    }
+                    _ => w.clone(),
+                })
+                .collect();
+            let line = format!("{verb} \"{}\" {}", path.display(), rest.join(" "));
             // Bad settings are for the command itself to refuse.
             let format = movie::parse_args(Default::default(), &path, &words[1..])
                 .map(|o| o.format)
                 .ok();
             let goes = format.map_or(path.clone(), |f| movie::film_path(&path, f));
             (line, Some(goes))
+        }
+        "scene" => {
+            // A word of its own unless there is a file of that name.
+            let path = whole(rest.trim_matches('"'), cwd);
+            match path.is_file() {
+                true => (format!("{verb} {}", path.display()), None),
+                false => same(),
+            }
         }
         _ => same(),
     }
@@ -340,6 +362,34 @@ impl Run<'_> {
         json!({ "text": if said.is_empty() { "nothing to run".into() } else { said.join("\n") } })
     }
 
+    /// Put a script in the tab and play it, once what is under way is done.
+    async fn scene(&self, args: &Value, cx: &mut AsyncApp) -> Result<Value> {
+        let path = args["path"].as_str().map(|p| whole(p, self.cwd.as_deref()));
+        let text = match (args["script"].as_str(), &path) {
+            (Some(text), None) => text.to_string(),
+            (None, Some(path)) => read_script(path)?,
+            _ => bail!("run_scene takes the script or its path, one of them"),
+        };
+        self.settle(cx).await?;
+        let before = self.viewer.update(cx, |this, cx| -> Result<_> {
+            if this.structure.is_none() {
+                bail!("nothing is open; open a structure first");
+            }
+            let before = this.error.take();
+            this.take_script(&text, path, cx);
+            this.run_scene(this.scenes.text.clone(), After::Play, true, cx);
+            Ok(before)
+        })??;
+        self.settle(cx).await?;
+        self.viewer.update(cx, |this, _| {
+            if let Some(e) = &this.error {
+                bail!("{e}");
+            }
+            this.error = before;
+            Ok(json!({ "text": this.scenes.said() }))
+        })?
+    }
+
     async fn one(&self, line: &str, cx: &mut AsyncApp) -> Result<String> {
         let (line, writes) = resolved(line, self.cwd.as_deref());
         let (verb, rest) = split(&line);
@@ -387,6 +437,14 @@ impl Run<'_> {
             result.map(|text| (text, this.film(), opened, before))
         })??;
 
+        // A scene's script runs first, and the film is begun after.
+        let film = match (&film, &writes) {
+            (None, Some(_)) if matches!(verb.as_str(), "movie" | "film") => {
+                self.settle(cx).await?;
+                self.viewer.update(cx, |this, _| this.film())?
+            }
+            _ => film,
+        };
         if let (Some(film), Some(path)) = (&film, &writes) {
             self.film(film, cx).await?;
             return self.viewer.update(cx, |this, _| {
@@ -417,6 +475,9 @@ impl Run<'_> {
             // An error from before is still the user's to read.
             this.error = before;
             match verb.as_str() {
+                "scene" if !rest.is_empty() && this.scenes.when().is_some() => {
+                    Ok(this.scenes.said())
+                }
                 "align" => Ok(this.log.last().map_or(text, |l| l.to_string())),
                 "analyse" | "analyze" | "analysis" if !rest.is_empty() => {
                     let found = this.analysis_found(false)?;
@@ -654,6 +715,9 @@ impl Viewer {
         if self.aligning.is_some() {
             return Some("Aligning".into());
         }
+        if self.scenes.is_running() {
+            return Some("Running the script".into());
+        }
         if self.open_when_found && self.searching.is_some() {
             return Some("Searching".into());
         }
@@ -761,6 +825,11 @@ impl Viewer {
         let Some(s) = &self.structure else {
             return Ok(v);
         };
+        if let Some((now, length)) = self.scenes.when() {
+            v["scene"] = json!({
+                "at_seconds": now, "length_seconds": length, "playing": self.scenes.is_playing(),
+            });
+        }
         v["view"] = json!({
             "representation": self.repr.label(),
             "coloring": self.coloring.label(),
@@ -1000,7 +1069,12 @@ impl Still {
         let m = cam.basis();
         let q = [0, 1, 2].map(|k| p[k] - cam.center[k]);
         let d = |r: [f32; 3]| r[0] * q[0] + r[1] * q[1] + r[2] * q[2];
-        let (v, _) = cam.warp([d(m[0]), d(m[1]), d(m[2])]);
+        let v = [d(m[0]), d(m[1]), d(m[2])];
+        // Behind a camera among the atoms: nowhere, and no line goes there.
+        if !cam.clears(v, 0.0) {
+            return [f32::NAN; 2];
+        }
+        let (v, _) = cam.warp(v);
         let (w, h) = (self.width as f32, self.height as f32);
         let scale = w.min(h) / (2.2 * cam.radius) * cam.zoom;
         [
@@ -1384,6 +1458,74 @@ mod tests {
         assert!(failed && said.contains("there is no tab 3"), "{said}");
     }
 
+    /// Written, mended, looked at and filmed, as an agent goes about it.
+    #[gpui::test]
+    fn an_agent_writes_a_scene_and_films_it(cx: &mut TestAppContext) {
+        let mut desk = Desk::new(cx);
+        let (failed, said, _) = desk.call(cx, "run_scene", json!({ "script": "hold(1)" }));
+        assert!(failed && said.contains("nothing is open"), "{said}");
+        let file = desk.path("4hhb.pdb.gz");
+        let (failed, said) = desk.run(cx, &[&format!("open {file}")]);
+        assert!(!failed, "{said}");
+        let (failed, said, _) = desk.call(cx, "run_scene", json!({}));
+        assert!(failed && said.contains("one of them"), "{said}");
+        let bad = json!({ "script": "hold(1)\nfocus(\"chain Q\")\n" });
+        let (failed, said, _) = desk.call(cx, "run_scene", bad);
+        assert!(failed && said.contains("line 2: "), "{said}");
+        let endless = json!({ "script": "while True:\n    hold(0)\n" });
+        let (failed, said, _) = desk.call(cx, "run_scene", endless);
+        assert!(failed && said.contains("line "), "{said}");
+
+        // A command it cannot run is told by the line it is on.
+        let bad = json!({ "script": "hold(1)\n\nshow(\"sticks chain (\")\n" });
+        let (failed, said, _) = desk.call(cx, "run_scene", bad);
+        assert!(failed && said.contains("line 3: "), "{said}");
+
+        let good = "motion_blur(0.5, 2)\nprint(chains(\"resn HEM\"))\norbit(90, 1)\n\
+                    show(\"color rainbow\")\nhold(1)\n";
+        std::fs::write(desk.path("tour.scene"), good).unwrap();
+        // By its path, from where the agent is.
+        let args = json!({ "path": desk.path("tour.scene") });
+        let (failed, said, _) = desk.call(cx, "run_scene", args);
+        assert!(!failed && said.contains("2.0 s long"), "{said}");
+        assert!(said.contains("['A', 'B', 'C', 'D']"), "{said}");
+        let (failed, said) = desk.run(cx, &["scene at 1.5"]);
+        assert!(!failed && said.contains("at 1.5 s"), "{said}");
+        let d = desk.describe(cx);
+        assert_eq!(d["scene"]["at_seconds"], 1.5);
+        assert_eq!(d["view"]["coloring"], "Rainbow");
+        let (failed, _) = desk.run(cx, &["scene stop"]);
+        assert!(!failed);
+        assert!(desk.describe(cx)["scene"].is_null());
+
+        // Both ways, whether or not it has just been run.
+        let film = desk.path("film.gif");
+        let line = format!("movie {film} scene fps=4 size=64x48");
+        let (failed, said, _) = desk.call(cx, "save_files", json!({ "commands": [line] }));
+        assert!(!failed && said.contains("saved"), "{said}");
+        assert!(std::fs::read(&film).unwrap().starts_with(b"GIF89a"));
+        let frames = desk.path("frames.png");
+        let tour = desk.path("tour.scene");
+        let line = format!("movie {frames} scene={tour} fps=4 size=64x48");
+        let (failed, said, _) = desk.call(cx, "save_files", json!({ "commands": [line] }));
+        assert!(!failed && said.contains("saved"), "{said}");
+        let made = said.rsplit("saved ").next().unwrap().trim().to_string();
+        assert_eq!(std::fs::read_dir(made).unwrap().count(), 9);
+        for (words, why) in [
+            ("scene seconds=3", "as long as"),
+            ("scene=no.scene", "read"),
+        ] {
+            let line = format!("movie {} {words}", desk.path("x.gif"));
+            let (failed, said, _) = desk.call(cx, "save_files", json!({ "commands": [line] }));
+            assert!(failed && said.contains(why), "{said}");
+        }
+        // The script itself can save nothing.
+        let sly = format!("show(\"save {}\")", desk.path("sly.png"));
+        let (failed, said, _) = desk.call(cx, "run_scene", json!({ "script": sly }));
+        assert!(failed && said.contains("line 1: "), "{said}");
+        assert!(!Path::new(&desk.path("sly.png")).exists());
+    }
+
     fn viewer_fit(desk: &Desk, cx: &mut TestAppContext) -> (f32, f32) {
         let viewer = desk.window.update(cx, |w, _, _| w.active()).unwrap();
         viewer.read_with(cx, |v, _| {
@@ -1417,6 +1559,15 @@ mod tests {
         let melt = desk.path("lj-melt.lammpstrj.gz");
         let mut ran = 0;
         for (state, lines) in examples() {
+            if state == "scene" {
+                // One script, and not lines of commands.
+                let (failed, said) = desk.run(cx, &[&format!("open {file}")]);
+                assert!(!failed, "{said}");
+                let args = json!({ "script": lines.join("\n") });
+                let (failed, said, _) = desk.call(cx, "run_scene", args);
+                assert!(!failed && said.contains("s long"), "{said}");
+                continue;
+            }
             let first = match state {
                 "protein" => vec![format!("open {file}")],
                 "overlay" => vec![

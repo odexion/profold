@@ -1,0 +1,119 @@
+# Haemoglobin, the action film. For 4HHB: open it first.
+# Cuts fall on a beat of 120 to the minute.
+beat = 0.5
+fps(24)
+motion_blur(shutter=0.5, samples=8)
+
+reset()
+show("cartoon", "color chain", "palette pastel", "style illustrative",
+     "water off", "hide resn PO4", "spheres resn HEM")
+
+middle = center("protein")
+iron = {}
+for c in "ABCD":
+    iron[c] = center(f"chain {c} and elem Fe")
+
+# The two-fold axis goes through the middles of A with C and of B with D.
+def pair(a, b):
+    return (center(f"protein and chain {a}") + center(f"protein and chain {b}")) / 2
+
+up = unit(pair("A", "C") - pair("B", "D"))
+east = unit(cross(up, vec(0, 1, 0.3)))
+north = cross(up, east)
+
+def around(point, azimuth, height, away, front=None, side=None, top=None):
+    """A place `away` from a point, by its angles about an upright."""
+    front, side, top = front or east, side or north, top or up
+    a, h = radians(azimuth), radians(height)
+    return point + away * (cos(h) * (cos(a) * front + sin(a) * side) + sin(h) * top)
+
+def haem(c, start, end, height, away, wide, seconds, lean=0, ease="in-out"):
+    """Round one haem, from the side it opens to."""
+    front = unit(iron[c] - middle)
+    side = unit(cross(up, front))
+    top = cross(front, side)
+    haze(16, 75)
+    look(around(iron[c], start, height, away, front, side, top), iron[c], up=top, fov=wide)
+    roll(lean, 0)
+    with together():
+        orbit(start - end, seconds, axis=top, ease=ease)
+        dolly(1.25, seconds, ease=ease)
+
+# Out of the dark: a slow push round the first haem.
+haze(14, 60)
+caption("4HHB", seconds=2)
+with together():
+    haem("B", -38, 22, -10, 17, 42, 6 * beat, lean=-8, ease="linear")
+    shake(0.3, 6 * beat)
+
+# Four quick cuts, one to a beat.
+for c, start, end, height, lean in [("A", -8, -16, 40, -16), ("C", -50, -40, -22, 18),
+                                    ("D", 12, 4, 48, -28), ("B", 60, 50, -4, 10)]:
+    with together():
+        haem(c, start, end, height, 17, 44, beat, lean, ease="out")
+        shake(1.2, beat, hit=True)
+
+# The whole of it, pulling back and up.
+look(around(middle, 200, -45, 62), middle, up=up, fov=52)
+haze(40, 120)
+with together():
+    look(around(middle, 262, 14, 104), middle, 6 * beat, up=up, fov=33, ease="out")
+    haze(80, 175, seconds=6 * beat, ease="out")
+    shake(0.3, 6 * beat)
+
+# Down the channel along the axis, turning.
+line = [middle + up * h + east * 2 * sin(h / 12) + north * 1.5 * cos(h / 15)
+        for h in range(60, -11, -5)]
+fov(66)
+haze(16, 78)
+with together():
+    fly(line, 5 * beat, up=east)
+    roll(140, 5 * beat)
+    shake(0.5, 5 * beat)
+
+# Bullet time: fast, almost stopped, fast.
+look(around(middle, 20, -18, 92), middle, up=up, fov=37)
+haze(70, 150)
+orbit(-120, beat, ease="out", axis=up)
+orbit(-20, 3 * beat, ease="linear", axis=up)
+orbit(-140, beat, ease="in", axis=up)
+
+# Into the last haem.
+face(iron["D"] - middle, 0, up=up)
+with together():
+    crash_zoom("chain D and resn HEM", 3 * beat, fov=58, margin=3, shake=2)
+    roll(20, 3 * beat, ease="in")
+    haze(14, 62, seconds=3 * beat, ease="in")
+
+# The room bends while the haem stands still.
+away = unit(iron["A"] - middle) + 0.75 * up
+look(iron["A"] + 60 * unit(away), iron["A"], up=up, fov=16)
+haze(66, 130)
+with together():
+    dolly_zoom(66, 4 * beat)
+    haze(18, 74, seconds=4 * beat)
+    roll(-12, 4 * beat)
+
+# Along chain B.
+fov(68)
+haze(14, 64)
+with together():
+    follow("protein and chain B and resi 6-90", 5 * beat)
+    shake(0.6, 5 * beat)
+
+# Three hits, and out.
+for azimuth, height, lean in [(-30, -40, 22), (95, 55, -24), (170, 10, 30)]:
+    look(around(middle, azimuth, height, 70), middle, up=up, fov=48)
+    haze(45, 120)
+    roll(lean, 0)
+    with together():
+        dolly(1.1, beat, ease="out")
+        shake(1.5, beat, hit=True)
+
+look(around(iron["C"], 0, 5, 15, unit(iron["C"] - middle)), iron["C"], up=up, fov=62)
+haze(14, 62)
+with together():
+    look(around(middle, 300, 8, 114), middle, 5 * beat, up=up, fov=33, ease="out")
+    haze(95, 210, seconds=5 * beat, ease="out")
+caption("Haemoglobin")
+orbit(-25, 6 * beat, ease="out", axis=up)
