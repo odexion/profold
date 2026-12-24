@@ -1,6 +1,6 @@
 [package]
 name = "profold"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 license = "MIT"
 description = "A molecular viewer for proteins, molecules, crystals and simulations, with structure prediction as a plugin"
@@ -55,6 +55,10 @@ objc2-foundation = { version = "0.3", features = ["NSData", "NSGeometry"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSWindow", "NSView", "NSScreen"] }
 # The window's own NSWindow, to change its width in place.
 raw-window-handle = "0.6"
+
+# Asks the desktop whether it draws title bars; what GPUI uses already.
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
 
 # `profold --version` prints to the terminal it was run from, although a
 # release build has no console of its own.

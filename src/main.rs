@@ -18,6 +18,8 @@ mod dssp;
 mod elements;
 mod fetch;
 mod formats;
+#[cfg(target_os = "linux")]
+mod frame;
 mod gpu;
 mod job;
 mod link;
@@ -112,7 +114,7 @@ fn main() {
                     // has none to give (GNOME on Wayland), the tab bar draws the
                     // window's buttons itself.
                     #[cfg(target_os = "linux")]
-                    window_decorations: Some(gpui::WindowDecorations::Server),
+                    window_decorations: Some(frame::decorations()),
                     app_id: Some("dev.profold".into()),
                     focus: true,
                     ..Default::default()

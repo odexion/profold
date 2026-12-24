@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1 — 2026-12-25
+
+- **On Windows, profold opens on a PC without Microsoft's Visual C++ runtime**,
+  where it stopped with "VCRUNTIME140.dll was not found". If yours did, install
+  it again: a copy that does not open cannot update itself.
+- **On Ubuntu and other GNOME desktops, the window has its buttons** to minimise,
+  maximise and close it, and can be resized from its edges.
+
 ## 0.9.0 — 2026-12-24
 
 ### Scenes

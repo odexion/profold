@@ -85,6 +85,11 @@ jobs:
           # An Intel binary runs under Rosetta on the Apple silicon runner.
           ./smoke/$bin --version | tee version.txt
           grep -q "profold ${TAG#v}" version.txt
+          # The runner has the Visual C++ runtime, and a clean Windows has not.
+          if [ "$bin" = profold.exe ] && grep -aqi 'vcruntime140' smoke/$bin; then
+            echo "::error::profold.exe needs VCRUNTIME140.dll"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

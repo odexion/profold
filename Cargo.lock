@@ -4355,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "profold"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -4379,6 +4379,7 @@ dependencies = [
  "tar",
  "unicode-segmentation",
  "ureq",
+ "wayland-client",
  "wgpu",
  "which 7.0.3",
  "windows-sys 0.59.0",
