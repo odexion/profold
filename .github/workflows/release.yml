@@ -54,10 +54,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
+      # No build cache: one saved under a tag is never read by the next tag.
       - name: Linux libraries
         if: runner.os == 'Linux'
         run: sudo bash scripts/linux-deps.sh
@@ -94,6 +91,8 @@ jobs:
           name: profold-${{ matrix.target }}
           path: dist/profold-${{ matrix.target }}.tar.gz*
           if-no-files-found: error
+          # The release has them too; long enough to run failed jobs again.
+          retention-days: 3
 
   publish:
     needs: build
