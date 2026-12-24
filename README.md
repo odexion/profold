@@ -427,6 +427,31 @@ frame counter, the simulation time, a scale bar, the colour legend and a
 caption. The preview plays the film as it will be made, and the console's
 `movie out.mp4 turn=360 fps=30 counter scalebar` makes one without the dialog.
 
+## Scenes
+
+A scene is a short script, in the manner of Python, of what the camera does and
+what is shown. The same script plays in the view and makes the film.
+**Film › Script a scene…** opens it beside the view, with four examples;
+⌘Return plays it.
+
+```python
+reset()
+show("cartoon", "color chain", "spheres ligand")
+with together():
+    orbit(360, seconds=8)
+    zoom(1.4, seconds=8)
+crash_zoom("chain D and resn HEM")
+hold(1)
+```
+
+The bar along the foot pauses it and goes through it by hand. Moving the
+structure pauses it too, and **Stop** gives your own view back. A mistake is
+shown at its line. **Film…** makes the film, with motion blur if the script asks
+for it, and so does `movie out.mp4 scene=tour.scene` in the console, where
+`scene tour.scene` plays a file. A script can reach no files, network or other
+programs, and saved sessions keep it. All of it is in
+[docs/scenes.md](docs/scenes.md).
+
 ## Comparing
 
 *Part of the SimpleFold plugin.* In a fold tab, an identifier can be folded or
@@ -571,6 +596,7 @@ Codex gives a tool a minute. For longer films, add `tool_timeout_sec = 600` unde
 | --- | --- | --- |
 | `guide` | How to do each kind of task, and what the numbers mean ([docs/agent-guide.md](docs/agent-guide.md)) | only reads |
 | `run_command` | Runs console commands, and waits for each to finish | changes the view |
+| `run_scene` | Plays a [scene script](#scenes), and says where it goes wrong | changes the view |
 | `save_files` | Runs commands that write files: `save` and `movie` | writes files |
 | `describe` | What is open, as data: chains, ligands, binding site, measurements, where an overlay's two structures differ, analysis | only reads |
 | `picture` | The view, as an image | only reads |
@@ -742,6 +768,7 @@ cargo test --release readme_gallery -- --ignored
 | [`gpu.rs`](src/gpu.rs), [`gpu.wgsl`](src/gpu.wgsl) | The same drawing on the graphics card, with wgpu |
 | [`trace.rs`](src/trace.rs), [`gpu_trace.rs`](src/gpu_trace.rs), [`trace.wgsl`](src/trace.wgsl) | Ray tracing, on the CPU and by a compute shader |
 | [`movie.rs`](src/movie.rs) | Films: frames, camera moves, overlays and encoders |
+| [`script/`](src/script/), [`ui/scene.rs`](src/ui/scene.rs) | Scene scripts: the language, what they say of any moment, and playing them |
 | [`settings.rs`](src/settings.rs) | Preferences kept between sessions |
 | [`update.rs`](src/update.rs) | Checking GitHub releases, and replacing the app with a new one |
 | [`fetch.rs`](src/fetch.rs) | Input classification, RCSB / AlphaFold / UniProt / PubChem |

@@ -19,8 +19,10 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::{json, Value};
 
+use crate::measure::Measurement;
 use crate::protein::{Cell, Structure};
 use crate::render::{self, Camera, Scene, Style};
+use crate::script::Timeline;
 
 // ---------------------------------------------------------------------------
 // Options
@@ -36,6 +38,8 @@ pub enum Motion {
     Rock,
     /// Along the path recorded in the viewport.
     Recorded,
+    /// As a scene's script says, for as long as it says.
+    Scene,
 }
 
 /// The screen axis the camera turns or rocks about.
@@ -339,6 +343,8 @@ pub struct Options {
     /// shown.
     pub trajectory: bool,
     pub motion: Motion,
+    /// The file of the script filmed; `None` for the one in the app.
+    pub scene: Option<PathBuf>,
     /// Through how far a turn goes, or how far either side a rock swings.
     pub degrees: f32,
     pub axis: Axis,
@@ -398,6 +404,7 @@ impl Default for Options {
         Options {
             trajectory: true,
             motion: Motion::Still,
+            scene: None,
             degrees: 360.0,
             axis: Axis::Vertical,
             seamless: true,
@@ -449,11 +456,12 @@ fn named<T: Copy>(table: &[(T, &'static str)], s: &str) -> Option<T> {
         .map(|(t, _)| *t)
 }
 
-const MOTIONS: [(Motion, &str); 4] = [
+const MOTIONS: [(Motion, &str); 5] = [
     (Motion::Still, "still"),
     (Motion::Turn, "turn"),
     (Motion::Rock, "rock"),
     (Motion::Recorded, "recorded"),
+    (Motion::Scene, "scene"),
 ];
 const AXES: [(Axis, &str); 3] = [
     (Axis::Vertical, "y"),
@@ -564,9 +572,9 @@ impl Options {
         };
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
         o.trajectory = b("trajectory", o.trajectory);
-        // A recording is gone at the next launch.
+        // A recording is gone at the next launch, and so is a scene.
         o.motion = named(&MOTIONS, s("motion"))
-            .filter(|m| *m != Motion::Recorded)
+            .filter(|m| !matches!(m, Motion::Recorded | Motion::Scene))
             .unwrap_or(o.motion);
         o.degrees = f("degrees", o.degrees);
         o.axis = named(&AXES, s("axis")).unwrap_or(o.axis);
@@ -700,6 +708,8 @@ pub struct Shot {
     pub from: usize,
     pub to: usize,
     pub t: f32,
+    /// When it is in the scene played, if one is.
+    pub at: Option<f64>,
 }
 
 impl Shot {
@@ -752,6 +762,8 @@ fn between(a: &Camera, b: &Camera, t: f32) -> Camera {
             b.perspective
         },
         slab: if t < 0.5 { a.slab } else { b.slab },
+        near: if t < 0.5 { a.near } else { b.near },
+        haze: if t < 0.5 { a.haze } else { b.haze },
     }
 }
 
@@ -821,13 +833,14 @@ pub fn plan(
                     o.axis,
                     o.degrees.to_radians() * (std::f32::consts::TAU * c).sin(),
                 ),
-                Motion::Still | Motion::Recorded => *base,
+                Motion::Still | Motion::Recorded | Motion::Scene => *base,
             };
             Shot {
                 camera,
                 from,
                 to,
                 t,
+                at: None,
             }
         })
         .collect()
@@ -863,7 +876,52 @@ fn plan_recorded(o: &Options, rec: &[Sample], fps: f32) -> Vec<Shot> {
                 from,
                 to,
                 t,
+                at: None,
             }
+        })
+        .collect()
+}
+
+/// A scene at `t`: where its camera is and what frame is on, as the
+/// viewport has it.
+fn moment(o: &Options, scene: &Timeline, t: f64, view: (usize, usize), count: usize) -> Shot {
+    let m = scene.at(t, view, count);
+    let (from, to, part) = if o.smooth > 0 {
+        let from = (m.along.floor() as usize).min(count.saturating_sub(1));
+        let to = (from + 1).min(count.saturating_sub(1));
+        (from, to, m.along.fract() as f32)
+    } else {
+        (m.frame, m.frame, 0.0)
+    };
+    Shot {
+        camera: m.camera,
+        from,
+        to,
+        t: part,
+        at: Some(t),
+    }
+}
+
+/// The shots of a scene, for a viewport `view` across and a trajectory of
+/// `count` frames. The last is the scene's end, unless that is where it
+/// began and the film is to loop: then it is left to the first.
+pub fn plan_scene(o: &Options, scene: &Timeline, view: (usize, usize), count: usize) -> Vec<Shot> {
+    let fps = o.fps.max(1) as f64;
+    let steps = (scene.length * fps).round() as usize;
+    let total = if o.seamless && steps > 1 && scene.loops() {
+        steps
+    } else {
+        steps + 1
+    };
+    let edges = scene.edges();
+    (0..total)
+        .map(|i| {
+            // On the moment a move ends or a cut falls when that is where
+            // the frame is, whatever the last digit of the sum says.
+            let t = (i as f64 / fps).min(scene.length);
+            let k = edges.partition_point(|e| *e < t - 1e-6);
+            let t = edges.get(k).filter(|e| **e < t + 1e-6).map_or(t, |e| *e);
+            moment(o, scene, t, view, count)
         })
         .collect()
 }
@@ -923,13 +981,40 @@ pub fn pose(s: &mut Structure, shot: &Shot) {
 // Drawing
 // ---------------------------------------------------------------------------
 
+/// How the app draws a structure posed.
+pub type Build = Arc<dyn Fn(&Structure) -> Scene + Send + Sync>;
+
+/// How things are shown for part of a film.
+#[derive(Clone)]
+pub struct Look {
+    /// With all its representations, layers and colours.
+    pub build: Build,
+    pub style: Style,
+    /// The colour key, drawn when the options ask for it.
+    pub legend: Option<Legend>,
+    /// Text pinned to atoms, by atom index, following them frame by frame.
+    pub labels: Vec<(u32, String)>,
+    /// What is measured, and the structure laid over if it is of that one.
+    /// Drawn in films of a scene, whose script may have asked for it.
+    pub measures: Vec<(Measurement, Option<Arc<Structure>>)>,
+}
+
+/// A scene being filmed: its timeline, and how things are shown once each
+/// of its changes is made. Before the first they are as in the job itself.
+pub struct Acted {
+    pub timeline: Arc<Timeline>,
+    /// What is measured before the first change.
+    pub measures: Vec<(Measurement, Option<Arc<Structure>>)>,
+    pub looks: Vec<Look>,
+}
+
 /// What a frame of the film is drawn from, besides its shot.
 pub struct Job {
     /// The structure as loaded, posed afresh for each shot.
     pub structure: Structure,
     /// How the app draws a structure posed, with all its representations,
     /// layers and colours.
-    pub build: Arc<dyn Fn(&Structure) -> Scene + Send + Sync>,
+    pub build: Build,
     pub style: Style,
     /// The page the app draws on, for `Background::Theme`.
     pub page: [f32; 3],
@@ -941,6 +1026,111 @@ pub struct Job {
     pub legend: Option<Legend>,
     /// Text pinned to atoms, by atom index, following them frame by frame.
     pub labels: Vec<(u32, String)>,
+    pub scene: Option<Acted>,
+}
+
+/// How things are shown in one shot.
+struct Seen<'a> {
+    build: &'a Build,
+    style: Style,
+    legend: Option<&'a Legend>,
+    labels: &'a [(u32, String)],
+}
+
+impl Job {
+    /// Which look a shot is in, counted from the job's own.
+    fn look_at(&self, shot: &Shot) -> usize {
+        match (&self.scene, shot.at) {
+            (Some(s), Some(t)) => s.timeline.look(t).min(s.looks.len()),
+            _ => 0,
+        }
+    }
+
+    fn look(&self, n: usize) -> Seen<'_> {
+        let made = self
+            .scene
+            .as_ref()
+            .and_then(|s| s.looks.get(n.checked_sub(1)?));
+        match made {
+            Some(l) => Seen {
+                build: &l.build,
+                style: l.style,
+                legend: l.legend.as_ref(),
+                labels: &l.labels,
+            },
+            None => Seen {
+                build: &self.build,
+                style: self.style,
+                legend: self.legend.as_ref(),
+                labels: &self.labels,
+            },
+        }
+    }
+
+    /// The colour behind everything, whatever is transparent on the page.
+    fn page_shown(&self) -> [f32; 3] {
+        match self.options.background {
+            Background::Color(c) => c,
+            Background::Theme | Background::Transparent => self.page,
+        }
+    }
+
+    /// The moments a shot is exposed at: one, or several over the time the
+    /// shutter is open in a scene that asks for motion blur. A cut closes
+    /// the shutter, so that no frame has two views in it.
+    fn exposures(&self, shot: &Shot) -> Vec<Shot> {
+        let (Some(scene), Some(t)) = (&self.scene, shot.at) else {
+            return vec![*shot];
+        };
+        let Some(blur) = scene.timeline.blur(t) else {
+            return vec![*shot];
+        };
+        let open = blur.shutter / self.options.fps.max(1) as f64;
+        let open = open.min(scene.timeline.next_cut(t).map_or(open, |c| c - t));
+        let count = self.structure.frame_count();
+        let all: Vec<Shot> = (0..blur.samples)
+            .map(|k| {
+                let t = t + open * k as f64 / blur.samples as f64;
+                moment(&self.options, &scene.timeline, t, self.view, count)
+            })
+            .collect();
+        // Nothing moves: one is as good as all of them.
+        let still =
+            |s: &Shot| (s.camera, s.from, s.to, s.t) == (shot.camera, shot.from, shot.to, shot.t);
+        if all.iter().all(still) {
+            return vec![*shot];
+        }
+        all
+    }
+}
+
+/// The mean of exposures of one size, each pixel weighted by how much of it
+/// is there.
+fn average(all: &[Vec<u8>]) -> Vec<u8> {
+    use rayon::prelude::*;
+    let n = all.len() as u32;
+    let mut out = vec![0u8; all[0].len()];
+    out.par_chunks_mut(4096).enumerate().for_each(|(k, part)| {
+        for (j, o) in part.chunks_exact_mut(4).enumerate() {
+            let at = k * 4096 + j * 4;
+            let mut sum = [0u32; 4];
+            for e in all {
+                let p = &e[at..at + 4];
+                let a = p[3] as u32;
+                for c in 0..3 {
+                    sum[c] += p[c] as u32 * a;
+                }
+                sum[3] += a;
+            }
+            if sum[3] > 0 {
+                for c in 0..3 {
+                    o[c] = ((sum[c] + sum[3] / 2) / sum[3]) as u8;
+                }
+            }
+            o[3] = ((sum[3] + n / 2) / n) as u8;
+        }
+    });
+    out
 }
 
 /// A drawn frame, as straight (not premultiplied) RGBA.
@@ -959,7 +1149,7 @@ const MAX_SIDE: usize = 8192;
 pub struct Drawer<'a> {
     job: &'a Job,
     posed: Structure,
-    last: Option<(usize, usize, u32)>,
+    last: Option<(usize, usize, usize, u32)>,
     scene: Option<Scene>,
     font: Option<ab_glyph::FontRef<'static>>,
 }
@@ -979,25 +1169,76 @@ impl<'a> Drawer<'a> {
 
     /// Shot `i`, `width` by `height`, drawn `ss` times over.
     pub fn draw(&mut self, i: usize, width: usize, height: usize, ss: usize) -> Picture {
+        let shot = self.job.shots[i];
+        let exposures = self.job.exposures(&shot);
+        let mut ss = if self.job.options.traced {
+            1
+        } else {
+            ss.max(1)
+        };
+        while ss > 1 && (width * ss > MAX_SIDE || height * ss > MAX_SIDE) {
+            ss /= 2;
+        }
+        let mut all: Vec<Vec<u8>> = exposures
+            .iter()
+            .map(|e| self.expose(e, width, height, ss))
+            .collect();
+        let mut pic = Picture {
+            width,
+            height,
+            rgba: if all.len() == 1 {
+                all.remove(0)
+            } else {
+                average(&all)
+            },
+        };
+        // Written over once, sharp, for the middle of the exposure.
+        let shot = exposures[exposures.len() / 2];
+        if exposures.len() > 1 {
+            pose(&mut self.posed, &shot);
+            self.last = None;
+        }
+        let cam = self.framed(&shot, width * ss, height * ss);
+        let mut small = cam;
+        small.pan = [cam.pan[0] / ss as f32, cam.pan[1] / ss as f32];
+        self.measure(&mut pic, &shot, &small);
+        self.pin_labels(&mut pic, &shot, &small);
+        self.overlay(&mut pic, &shot, &cam, ss);
+        pic
+    }
+
+    /// A shot's camera for a picture `rw` by `rh`. The pan is in the
+    /// viewport's pixels; the picture is framed on its shorter side, as the
+    /// viewport is.
+    fn framed(&self, shot: &Shot, rw: usize, rh: usize) -> Camera {
+        let mut cam = shot.camera;
+        let k = rw.min(rh) as f32 / self.job.view.0.min(self.job.view.1).max(1) as f32;
+        cam.pan = [cam.pan[0] * k, cam.pan[1] * k];
+        cam
+    }
+
+    /// What a shot sees, as RGBA `width` by `height`, with nothing written
+    /// over it.
+    fn expose(&mut self, shot: &Shot, width: usize, height: usize, ss: usize) -> Vec<u8> {
         let job = self.job;
         let o = &job.options;
-        let shot = job.shots[i];
-        let key = (shot.from, shot.to, (shot.t * 10_000.0) as u32);
+        let n = job.look_at(shot);
+        let look = job.look(n);
+        let key = (n, shot.from, shot.to, (shot.t * 10_000.0) as u32);
         if self.last != Some(key) || self.scene.is_none() {
-            pose(&mut self.posed, &shot);
-            self.scene = Some((job.build)(&self.posed).stamp());
+            pose(&mut self.posed, shot);
+            self.scene = Some((look.build)(&self.posed).stamp());
             self.last = Some(key);
         }
         let scene = self.scene.as_ref().expect("built above");
+        let (rw, rh) = (width * ss, height * ss);
+        let cam = self.framed(shot, rw, rh);
 
         if o.traced {
-            let mut cam = shot.camera;
-            let k = width.min(height) as f32 / job.view.0.min(job.view.1).max(1) as f32;
-            cam.pan = [cam.pan[0] * k, cam.pan[1] * k];
             let traced =
-                crate::trace::trace(scene, &cam, width, height, job.style, &Default::default())
+                crate::trace::trace(scene, &cam, width, height, look.style, &Default::default())
                     .expect("not cancelled");
-            let rgba = match o.background {
+            return match o.background {
                 Background::Transparent => traced.transparent(),
                 Background::Theme | Background::Color(_) => {
                     let page = match o.background {
@@ -1011,35 +1252,16 @@ impl<'a> Drawer<'a> {
                     rgba
                 }
             };
-            let mut pic = Picture {
-                width,
-                height,
-                rgba,
-            };
-            self.pin_labels(&mut pic, &cam);
-            self.overlay(&mut pic, &shot, &cam, 1);
-            return pic;
         }
-
-        let mut ss = ss.max(1);
-        while ss > 1 && (width * ss > MAX_SIDE || height * ss > MAX_SIDE) {
-            ss /= 2;
-        }
-        let (rw, rh) = (width * ss, height * ss);
-        // The pan is in the viewport's pixels; the picture is framed on its
-        // shorter side, as the viewport is.
-        let mut cam = shot.camera;
-        let k = rw.min(rh) as f32 / job.view.0.min(job.view.1).max(1) as f32;
-        cam.pan = [cam.pan[0] * k, cam.pan[1] * k];
 
         let big = match o.background {
-            Background::Transparent => render::render_transparent(scene, &cam, rw, rh, job.style),
+            Background::Transparent => render::render_transparent(scene, &cam, rw, rh, look.style),
             Background::Theme | Background::Color(_) => {
                 let page = match o.background {
                     Background::Color(c) => c,
                     _ => job.page,
                 };
-                let mut rgba = render::render(scene, &cam, rw, rh, page, job.style).bgra;
+                let mut rgba = render::render(scene, &cam, rw, rh, page, look.style).bgra;
                 for p in rgba.chunks_exact_mut(4) {
                     p.swap(0, 2);
                     p[3] = 255;
@@ -1047,28 +1269,69 @@ impl<'a> Drawer<'a> {
                 rgba
             }
         };
-        let mut pic = Picture {
-            width,
-            height,
-            rgba: shrink(&big, rw, rh, ss),
+        shrink(&big, rw, rh, ss)
+    }
+
+    /// The scene's measurements, dashed from atom to atom with their
+    /// figures.
+    fn measure(&self, pic: &mut Picture, shot: &Shot, cam: &Camera) {
+        let (Some(scene), Some(font)) = (&self.job.scene, &self.font) else {
+            return;
         };
-        let mut small = cam;
-        small.pan = [cam.pan[0] / ss as f32, cam.pan[1] / ss as f32];
-        self.pin_labels(&mut pic, &small);
-        self.overlay(&mut pic, &shot, &cam, ss);
-        pic
+        let measures = match self.job.look_at(shot) {
+            0 => &scene.measures,
+            n => &scene.looks[n - 1].measures,
+        };
+        // The figures as large as the labels, and the rest by them as it is
+        // in the viewport, where they are twelve points high.
+        let size = label_size(pic);
+        let u = size / 12.0;
+        let ends: Vec<_> = measures
+            .iter()
+            .flat_map(|(m, other)| m.segments(other.as_deref().unwrap_or(&self.posed)))
+            .filter_map(|(a, b)| {
+                Some((
+                    on_picture(cam, pic.width, pic.height, a)?,
+                    on_picture(cam, pic.width, pic.height, b)?,
+                ))
+            })
+            .collect();
+        for (wide, a, color) in [(3.5, 0.8, [0.102; 3]), (1.75, 1.0, [1.0, 0.824, 0.247])] {
+            for &(from, to) in &ends {
+                dashes(pic, from, to, wide * u, [5.0 * u, 4.0 * u], a, color);
+            }
+        }
+        for (m, other) in measures {
+            let s = other.as_deref().unwrap_or(&self.posed);
+            let Some(((x, y), v)) = m
+                .anchor(s)
+                .and_then(|p| on_picture(cam, pic.width, pic.height, p))
+                .zip(m.value(s))
+            else {
+                continue;
+            };
+            // Dark on light or light on dark, the other way round from the
+            // page.
+            let (ink, page) = (self.ink(), self.job.page_shown());
+            let said = m.kind.format(v);
+            let (x, pad) = (x + 6.0 * u, 5.0 * u);
+            let w = text_width(font, &said, size) + pad * 2.0;
+            rect(pic, x, y - 9.0 * u, w, 17.0 * u, ink);
+            text(pic, font, &said, x + pad, y + size * 0.33, size, page);
+        }
     }
 
     /// The labels pinned to atoms, where the atoms are in this shot.
-    fn pin_labels(&self, pic: &mut Picture, cam: &Camera) {
+    fn pin_labels(&self, pic: &mut Picture, shot: &Shot, cam: &Camera) {
         let Some(font) = &self.font else { return };
         let pinned: Vec<([f32; 3], &str)> = self
             .job
+            .look(self.job.look_at(shot))
             .labels
             .iter()
             .filter_map(|(a, t)| Some((self.posed.atoms.get(*a as usize)?.pos, t.as_str())))
             .collect();
-        let size = (pic.width.min(pic.height) as f32 * 0.022).max(10.0);
+        let size = label_size(pic);
         draw_labels(pic, font, cam, &pinned, size, self.ink(), self.job.page);
     }
 
@@ -1134,10 +1397,22 @@ impl<'a> Drawer<'a> {
             }
         }
 
-        let caption = o.caption.trim();
-        if !caption.is_empty() {
-            let size = (short * 0.05).max(12.0) * o.caption_size.factor();
-            let p = o.caption_place;
+        // The film's own caption, and the one the scene has up.
+        let said = match (&self.job.scene, shot.at) {
+            (Some(s), Some(t)) => s.timeline.caption(t).trim(),
+            _ => "",
+        };
+        for (caption, p, fits) in [
+            (o.caption.trim(), o.caption_place, false),
+            (said, Place::Bottom, true),
+        ] {
+            if caption.is_empty() {
+                continue;
+            }
+            let mut size = caption_size(short) * o.caption_size.factor();
+            if fits {
+                size = fitted(font, caption, size, w - margin * 2.0);
+            }
             let tw = text_width(font, caption, size);
             let x = match p {
                 Place::TopLeft | Place::BottomLeft => margin,
@@ -1157,13 +1432,24 @@ impl<'a> Drawer<'a> {
             } else {
                 margin + before + size * 0.8
             };
+            if fits {
+                // It lies over the structure, so on a strip of the page, as
+                // labels do.
+                let pad = size * 0.3;
+                for py in (y - size * 0.8 - pad) as i64..(y + size * 0.2 + pad) as i64 {
+                    for px in (x - pad) as i64..(x + tw + pad) as i64 {
+                        blend(pic, px, py, 0.85, self.job.page_shown());
+                    }
+                }
+            }
             text(pic, font, caption, x, y, size, ink);
             for c in sides {
                 used[c.index()] = before + size + gap;
             }
         }
 
-        if let (true, Some(legend)) = (o.legend, &self.job.legend) {
+        let legend = self.job.look(self.job.look_at(shot)).legend;
+        if let (true, Some(legend)) = (o.legend, legend) {
             let titled;
             let legend = match o.legend_title.trim() {
                 "" => legend,
@@ -1228,6 +1514,28 @@ impl<'a> Drawer<'a> {
         }
         auto_ink(self.job.options.background, self.job.page)
     }
+}
+
+/// How large a caption is in a picture whose shorter side is `short`.
+fn caption_size(short: f32) -> f32 {
+    (short * 0.05).max(12.0)
+}
+
+/// As large as `size`, or as goes across `width`.
+fn fitted(font: &ab_glyph::FontRef<'static>, text: &str, size: f32, width: f32) -> f32 {
+    size * (width / text_width(font, text, size).max(1.0)).min(1.0)
+}
+
+/// The size to set a scene's caption in for it to be as large over a view
+/// `width` across, `short` on its shorter side, as in the film: in ems, as
+/// type is measured elsewhere, and not from the top of a line to its foot.
+pub fn caption_ems(text: &str, width: f32, short: f32) -> f32 {
+    use ab_glyph::Font;
+    let Some(font) = font() else {
+        return caption_size(short);
+    };
+    let size = fitted(&font, text, caption_size(short), width - short * 0.07);
+    size * font.units_per_em().unwrap_or(1000.0) / font.height_unscaled().max(1.0)
 }
 
 /// Whichever of dark or light writing stands out from `background`, drawn
@@ -1533,6 +1841,65 @@ fn blend(pic: &mut Picture, x: i64, y: i64, a: f32, color: [f32; 3]) {
     p[3] = (oa * 255.0 + 0.5) as u8;
 }
 
+/// How large the text pinned to atoms is.
+fn label_size(pic: &Picture) -> f32 {
+    (pic.width.min(pic.height) as f32 * 0.022).max(10.0)
+}
+
+/// Where a point of the structure falls in a picture, unless it is behind
+/// the camera or too near it to be drawn.
+fn on_picture(cam: &Camera, width: usize, height: usize, p: [f32; 3]) -> Option<(f32, f32)> {
+    let (w, h) = (width as f32, height as f32);
+    let q = [0, 1, 2].map(|i| p[i] - cam.center[i]);
+    let v = cam.basis().map(|r| r[0] * q[0] + r[1] * q[1] + r[2] * q[2]);
+    if !cam.clears(v, 0.0) {
+        return None;
+    }
+    let (v, _) = cam.warp(v);
+    let scale = w.min(h) / (2.2 * cam.radius) * cam.zoom;
+    Some((
+        w * 0.5 + cam.pan[0] + v[0] * scale,
+        h * 0.5 + cam.pan[1] - v[1] * scale,
+    ))
+}
+
+/// A line in dashes, `dash` long and as far apart as its second says, its
+/// edges softened over a pixel.
+fn dashes(
+    pic: &mut Picture,
+    from: (f32, f32),
+    to: (f32, f32),
+    wide: f32,
+    dash: [f32; 2],
+    a: f32,
+    color: [f32; 3],
+) {
+    let d = (to.0 - from.0, to.1 - from.1);
+    let long = d.0.hypot(d.1);
+    let half = wide * 0.5;
+    let reach = half + 1.0;
+    let span = |a: f32, b: f32, most: usize| {
+        let lo = (a.min(b) - reach).floor().max(0.0) as i64;
+        (lo, (a.max(b) + reach).ceil().min(most as f32) as i64)
+    };
+    if long < 1e-3 {
+        return;
+    }
+    let (x0, x1) = span(from.0, to.0, pic.width);
+    let (y0, y1) = span(from.1, to.1, pic.height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let q = (x as f32 + 0.5 - from.0, y as f32 + 0.5 - from.1);
+            let along = (q.0 * d.0 + q.1 * d.1) / long;
+            let off = (q.0 * d.1 - q.1 * d.0).abs() / long;
+            if along < 0.0 || along > long || along % (dash[0] + dash[1]) > dash[0] {
+                continue;
+            }
+            blend(pic, x, y, a * (half + 0.5 - off).clamp(0.0, 1.0), color);
+        }
+    }
+}
+
 fn rect(pic: &mut Picture, x: f32, y: f32, w: f32, h: f32, color: [f32; 3]) {
     let (x0, x1, y0, y1) = (
         x.floor() as i64,
@@ -1628,7 +1995,12 @@ pub fn draw_labels(
             p[2] - cam.center[2],
         ];
         let d = |r: [f32; 3]| r[0] * q[0] + r[1] * q[1] + r[2] * q[2];
-        let (v, _) = cam.warp([d(m[0]), d(m[1]), d(m[2])]);
+        let v = [d(m[0]), d(m[1]), d(m[2])];
+        // Behind a camera among the atoms, or too near it to be drawn.
+        if !cam.clears(v, 0.0) {
+            continue;
+        }
+        let (v, _) = cam.warp(v);
         let x = w * 0.5 + cam.pan[0] + v[0] * scale + size * 0.4;
         let y = h * 0.5 + cam.pan[1] - v[1] * scale;
         let tw = text_width(font, label, size);
@@ -2258,6 +2630,10 @@ pub fn parse_args(base: Options, path: &Path, words: &[String]) -> Result<Option
             }
             "still" => o.motion = Motion::Still,
             "recorded" => o.motion = Motion::Recorded,
+            "scene" => {
+                o.motion = Motion::Scene;
+                o.scene = (!v.is_empty()).then(|| PathBuf::from(v));
+            }
             "axis" => {
                 o.axis = named(&AXES, v)
                     .or(match v {
@@ -2401,6 +2777,8 @@ mod tests {
             radius: 10.0,
             perspective: false,
             slab: None,
+            near: 0.0,
+            haze: None,
         }
     }
 
@@ -2521,6 +2899,7 @@ mod tests {
                 from: 0,
                 to: 1,
                 t: 0.5,
+                at: None,
             },
         );
         // Through the wall at 10, not back across the box through 5.
@@ -2645,6 +3024,7 @@ mod tests {
             options,
             legend,
             labels: Vec::new(),
+            scene: None,
         };
         Drawer::new(&job).draw(0, 400, 300, 1)
     }
@@ -2850,6 +3230,7 @@ mod tests {
             options,
             legend: None,
             labels: Vec::new(),
+            scene: None,
         };
         let result = export(&job, path, &progress);
         if cancel {
@@ -3069,6 +3450,7 @@ mod tests {
                 options,
                 legend: None,
                 labels: Vec::new(),
+                scene: None,
             };
             Drawer::new(&job).draw(0, 160, 120, 2)
         };
@@ -3118,6 +3500,7 @@ mod tests {
                 options,
                 legend: None,
                 labels,
+                scene: None,
             };
             Drawer::new(&job).draw(0, 320, 240, 1)
         };
@@ -3129,6 +3512,211 @@ mod tests {
             .filter(|(a, b)| a != b)
             .count();
         assert!(changed > 100, "{changed} pixels changed");
+    }
+
+    /// A film of a script about crambin, small and quick to draw.
+    fn filmed(script: &str, options: Options) -> Job {
+        let sample = crate::samples::SAMPLES
+            .iter()
+            .find(|s| s.file == "1crn.pdb.gz")
+            .unwrap();
+        let s = crate::formats::load_bytes(sample.file, sample.bytes.to_vec()).unwrap();
+        let home = Camera::frame(&s);
+        let set = crate::script::Set {
+            structure: Arc::new(s.clone()),
+            home,
+            now: home,
+        };
+        let played =
+            crate::script::run(script, &set, Default::default(), &AtomicBool::new(false)).unwrap();
+        let build = |color: render::Coloring| -> Build {
+            Arc::new(move |s: &Structure| {
+                render::build_scene(
+                    s,
+                    render::Repr::Spacefill,
+                    color,
+                    1.0,
+                    Style::Studio,
+                    render::Palette::Spectrum,
+                    true,
+                    true,
+                    &render::Appearance::default(),
+                )
+            })
+        };
+        let options = Options {
+            motion: Motion::Scene,
+            ..options
+        };
+        let view = (320, 240);
+        // Each change of look goes to the next colouring.
+        let looks = (0..played.timeline.changes.len())
+            .map(|_| Look {
+                build: build(render::Coloring::Rainbow),
+                style: Style::Studio,
+                legend: None,
+                labels: Vec::new(),
+                measures: Vec::new(),
+            })
+            .collect();
+        Job {
+            build: build(render::Coloring::Element),
+            style: Style::Studio,
+            page: [0.97, 0.97, 0.96],
+            view,
+            shots: plan_scene(&options, &played.timeline, view, 1),
+            structure: s,
+            options,
+            legend: None,
+            labels: Vec::new(),
+            scene: Some(Acted {
+                timeline: Arc::new(played.timeline),
+                measures: Vec::new(),
+                looks,
+            }),
+        }
+    }
+
+    /// The frame `at`, with no blur of its own.
+    fn sharp(job: &Job, script: &str, at: f64) -> Vec<u8> {
+        let plain = filmed(script, job.options.clone());
+        let scene = &plain.scene.as_ref().unwrap().timeline;
+        let shot = moment(&plain.options, scene, at, plain.view, 1);
+        let plain = Job {
+            shots: vec![shot],
+            ..plain
+        };
+        Drawer::new(&plain).draw(0, 96, 72, 1).rgba
+    }
+
+    #[test]
+    fn motion_blur_is_the_plain_average_of_its_exposures() {
+        let options = Options {
+            fps: 10,
+            ..Options::default()
+        };
+        let script = "orbit(90, 1, ease='linear')\nhold(1)\n";
+        let job = filmed(&format!("motion_blur(0.5, 5)\n{script}"), options.clone());
+        for background in [Background::Theme, Background::Transparent] {
+            let mut job = filmed(&format!("motion_blur(0.5, 5)\n{script}"), options.clone());
+            job.options.background = background;
+            let got = Drawer::new(&job).draw(3, 96, 72, 1).rgba;
+            // Open for half of a tenth of a second from 0.3 s on.
+            let each: Vec<Vec<u8>> = (0..5)
+                .map(|k| sharp(&job, script, 0.3 + 0.05 * k as f64 / 5.0))
+                .collect();
+            let mut moved = 0;
+            for i in 0..96 * 72 {
+                let p: Vec<[f64; 4]> = each
+                    .iter()
+                    .map(|e| [0, 1, 2, 3].map(|c| e[i * 4 + c] as f64))
+                    .collect();
+                let a: f64 = p.iter().map(|p| p[3]).sum();
+                for c in 0..3 {
+                    let sum: f64 = p.iter().map(|p| p[c] * p[3]).sum();
+                    let want = if a > 0.0 { sum / a } else { 0.0 };
+                    let d = (got[i * 4 + c] as f64 - want).abs();
+                    assert!(d <= 0.5 + 1e-9, "pixel {i}: {} for {want}", got[i * 4 + c]);
+                }
+                assert!((got[i * 4 + 3] as f64 - a / 5.0).abs() <= 0.5 + 1e-9);
+                moved += p.iter().any(|q| *q != p[0]) as usize;
+            }
+            assert!(moved > 500, "only {moved} pixels moved");
+        }
+        // Where nothing moves it is one picture, and not five.
+        assert_eq!(job.exposures(&job.shots[15]).len(), 1);
+        assert_eq!(
+            Drawer::new(&job).draw(15, 96, 72, 1).rgba,
+            sharp(&job, script, 1.5)
+        );
+    }
+
+    #[test]
+    fn a_cut_or_a_change_of_look_is_never_mixed_into_the_frame_before() {
+        let options = Options {
+            fps: 10,
+            ..Options::default()
+        };
+        // Both fall in the middle of an open shutter.
+        for cut in ["reset()\n", "show('color rainbow')\n"] {
+            let job = filmed(
+                &format!("motion_blur(1, 8)\norbit(90, 0.35, ease='linear')\n{cut}orbit(90, 0.35, ease='linear')\n"),
+                options.clone(),
+            );
+            let all = job.exposures(&job.shots[3]);
+            assert_eq!(all.len(), 8);
+            assert!(all.iter().all(|s| s.at.unwrap() < 0.35), "{cut}");
+            assert!(all.iter().all(|s| job.look_at(s) == 0));
+        }
+    }
+
+    #[test]
+    fn a_scenes_words_are_drawn_while_they_last() {
+        let options = Options {
+            fps: 10,
+            ..Options::default()
+        };
+        let job = filmed("caption('Crambin', 0.5)\nhold(1)\n", options.clone());
+        let mut d = Drawer::new(&job);
+        let (with, without) = (d.draw(2, 320, 240, 1), d.draw(8, 320, 240, 1));
+        assert_ne!(with.rgba, without.rgba);
+        // Along the foot, and nowhere else.
+        let top = 320 * 4 * 160;
+        assert_eq!(with.rgba[..top], without.rgba[..top]);
+    }
+
+    #[test]
+    fn what_a_scene_measures_is_drawn_from_atom_to_atom() {
+        let options = Options {
+            fps: 10,
+            ..Options::default()
+        };
+        let mut job = filmed("hold(1)", options);
+        let plain = Drawer::new(&job).draw(0, 320, 240, 1).rgba;
+        // The two ends of crambin.
+        let atoms = vec![1, job.structure.atoms.len() - 1];
+        let m = Measurement {
+            kind: crate::measure::Kind::Distance,
+            which: 0,
+            atoms: atoms.clone(),
+        };
+        job.scene.as_mut().unwrap().measures = vec![(m, None)];
+        let got = Drawer::new(&job).draw(0, 320, 240, 1).rgba;
+        let yellow: Vec<(f32, f32)> = (0..320 * 240)
+            .filter(|i| {
+                got[i * 4..i * 4 + 3] == [255, 210, 63] && got[i * 4..][..3] != plain[i * 4..][..3]
+            })
+            .map(|i| ((i % 320) as f32 + 0.5, (i / 320) as f32 + 0.5))
+            .collect();
+        assert!(yellow.len() > 10, "{}", yellow.len());
+        let cam = job.shots[0].camera;
+        let ends =
+            [0, 1].map(|k| on_picture(&cam, 320, 240, job.structure.atoms[atoms[k]].pos).unwrap());
+        let long = (ends[1].0 - ends[0].0).hypot(ends[1].1 - ends[0].1);
+        for (x, y) in yellow {
+            let off = ((x - ends[0].0) * (ends[1].1 - ends[0].1)
+                - (y - ends[0].1) * (ends[1].0 - ends[0].0))
+                .abs()
+                / long;
+            assert!(off < 1.5, "{off} off the line");
+        }
+    }
+
+    #[test]
+    fn a_scene_is_as_long_as_its_script_at_any_rate() {
+        for (fps, n) in [(24, 49), (30, 61), (7, 15)] {
+            let options = Options {
+                fps,
+                ..Options::default()
+            };
+            let job = filmed(
+                "orbit(90, 1)\nlook([0, 0, 50], [0, 0, 0])\nhold(1)",
+                options,
+            );
+            assert_eq!(job.shots.len(), n);
+            assert_eq!(job.shots[0].at, Some(0.0));
+            assert_eq!(job.shots[n - 1].at, Some(2.0));
+        }
     }
 
     #[test]
@@ -3243,6 +3831,7 @@ fn film_samples() {
                 more: 0,
             }),
             labels: Vec::new(),
+            scene: None,
         };
         let t = std::time::Instant::now();
         let progress = Progress::default();

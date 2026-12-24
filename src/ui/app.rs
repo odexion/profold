@@ -36,6 +36,8 @@ mod console;
 mod export;
 #[path = "remote.rs"]
 pub mod remote;
+#[path = "scene.rs"]
+mod scene;
 #[path = "session.rs"]
 mod session;
 use crate::measure::{self, Measurement};
@@ -789,6 +791,9 @@ pub struct Viewer {
     /// The film dialog, its preview and export, and recording.
     movie: export::Movie,
 
+    /// Scenes: the script, and the one on screen.
+    scenes: scene::Scenes,
+
     /// Trajectory playback.
     playing: bool,
     play_task: Option<Task<()>>,
@@ -924,6 +929,7 @@ impl Viewer {
         let focus = cx.focus_handle();
         window.focus(&input.read(cx).focus_handle(cx));
         let settings = Settings::load();
+        let scenes = scene::Scenes::new(window, cx);
 
         Self {
             mode,
@@ -964,6 +970,8 @@ impl Viewer {
                 radius: 1.0,
                 perspective: false,
                 slab: None,
+                near: 0.0,
+                haze: None,
             },
             repr: Repr::Cartoon,
             coloring: Coloring::Chain,
@@ -1058,6 +1066,7 @@ impl Viewer {
             all_chains: false,
             saved: settings.to_json(),
             movie: Default::default(),
+            scenes,
             playing: false,
             play_task: None,
             scrubber: Rc::new(Shared::new(Bounds::default())),
@@ -1224,6 +1233,7 @@ impl Viewer {
     }
 
     fn show(&mut self, structure: Structure, cx: &mut Context<Self>) {
+        self.leave_scene(cx);
         let polymer = structure.has_polymer();
         self.coloring = if structure.has_confidence {
             Coloring::Confidence
@@ -1305,6 +1315,7 @@ impl Viewer {
         matched: usize,
         cx: &mut Context<Self>,
     ) {
+        self.leave_scene(cx);
         self.origin = None;
         self.coloring = Coloring::Pair;
         self.camera = Camera {
@@ -1548,6 +1559,7 @@ impl Viewer {
             (!all.is_empty()).then(|| Camera {
                 perspective: self.camera.perspective,
                 slab: self.camera.slab,
+                haze: self.camera.haze,
                 ..Camera::frame_all(&all)
             })
         };
@@ -1559,6 +1571,10 @@ impl Viewer {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        // A scene's looks are only being gone through, to be built when shown.
+        if self.scenes.staging() {
+            return;
+        }
         let residues: usize = self
             .visible()
             .iter()
@@ -1812,6 +1828,10 @@ impl Viewer {
 
     /// Keep how the structure is shown, if it changed, as a step to undo.
     fn remember(&mut self) {
+        // What a scene shows is not a change anyone made.
+        if self.scenes.is_up() {
+            return;
+        }
         let Some(now) = self.look_now() else { return };
         if self.history.last() == Some(&now) {
             return;
@@ -1828,23 +1848,8 @@ impl Viewer {
         }
     }
 
-    /// Show the structure as it was shown a step ago, or with `redo` a step
-    /// on again.
-    pub fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
-        let target = if redo {
-            let Some(next) = self.undone.pop() else {
-                return;
-            };
-            self.history.push(next.clone());
-            next
-        } else {
-            if self.history.len() < 2 {
-                return;
-            }
-            let now = self.history.pop().unwrap();
-            self.undone.push(now);
-            self.history.last().unwrap().clone()
-        };
+    /// Take on a way of being shown, to be built after.
+    fn show_as(&mut self, target: &ShownAs) {
         self.repr = target.repr;
         self.coloring = target.coloring;
         self.style = target.style;
@@ -1867,12 +1872,42 @@ impl Viewer {
         self.measurements = target.measurements.clone();
         self.pair_colors = target.pair_colors;
         if let Some(s) = self.structure.as_mut() {
+            // Copied only when it must change: a trajectory is large.
+            let painted: HashMap<_, _> = target.ligand_paint.iter().cloned().collect();
+            let same = s.ligand_paint == painted
+                && s.chains
+                    .iter()
+                    .zip(&target.chain_colors)
+                    .all(|(c, t)| c.color == *t);
+            if same {
+                return;
+            }
             let s = Arc::make_mut(s);
             for (c, color) in s.chains.iter_mut().zip(&target.chain_colors) {
                 c.color = *color;
             }
-            s.ligand_paint = target.ligand_paint.iter().cloned().collect();
+            s.ligand_paint = painted;
         }
+    }
+
+    /// Show the structure as it was shown a step ago, or with `redo` a step
+    /// on again.
+    pub fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
+        let target = if redo {
+            let Some(next) = self.undone.pop() else {
+                return;
+            };
+            self.history.push(next.clone());
+            next
+        } else {
+            if self.history.len() < 2 {
+                return;
+            }
+            let now = self.history.pop().unwrap();
+            self.undone.push(now);
+            self.history.last().unwrap().clone()
+        };
+        self.show_as(&target);
         // Not a new step: the look being shown is the one the history ends on.
         self.last_change = std::time::Instant::now() - UNDO_PAUSE;
         self.rebuild(cx);
@@ -1929,6 +1964,7 @@ impl Viewer {
         let start = self.camera;
         let (axis, angle) = start.turn_to(view.orientation);
         self.camera.perspective = view.perspective;
+        self.camera.haze = view.haze;
         self.camera.slab = view.slab;
         self.fly_task = Some(cx.spawn(async move |this, cx| {
             for k in 1..=FLY_FRAMES {
@@ -2067,6 +2103,7 @@ impl Viewer {
         if k == self.assembly {
             return;
         }
+        self.leave_scene(cx);
         let shown = match k.and_then(|k| base.assemblies.get(k)) {
             Some(a) => {
                 let mut built = crate::assembly::build(&base, a);
@@ -2159,7 +2196,12 @@ impl Viewer {
             p[2] - cam.center[2],
         ];
         let d = |r: [f32; 3]| r[0] * q[0] + r[1] * q[1] + r[2] * q[2];
-        let (v, _) = cam.warp([d(m[0]), d(m[1]), d(m[2])]);
+        let v = [d(m[0]), d(m[1]), d(m[2])];
+        // Behind a camera among the atoms, or too near it to be drawn.
+        if !cam.clears(v, 0.0) {
+            return None;
+        }
+        let (v, _) = cam.warp(v);
         let scale = w.min(h) as f32 / (2.2 * cam.radius) * cam.zoom;
         let k = w as f32 / width;
         let x = (w as f32 * 0.5 + cam.pan[0] + v[0] * scale) / k;
@@ -2171,6 +2213,7 @@ impl Viewer {
         self.busy = None;
         self.progress = None;
         if result.is_ok() {
+            self.leave_scene(cx);
             // Said while this was on its way.
             self.error = None;
         }
@@ -2896,6 +2939,7 @@ impl Viewer {
             cx.notify();
             return;
         }
+        self.pause_scene();
         let count = self.frame_count();
         if count < 2 {
             return;
@@ -2933,6 +2977,10 @@ impl Viewer {
 
     /// Write the preferences out if they have changed since last time.
     fn persist(&mut self) {
+        // Nor a preference.
+        if self.scenes.is_up() || self.scenes.staging() {
+            return;
+        }
         let json = Settings {
             momentum: self.momentum,
             axes: self.show_axes,
@@ -3079,6 +3127,7 @@ impl Viewer {
         let Some(shown) = self.structure.clone() else {
             anyhow::bail!("nothing is open")
         };
+        self.leave_scene(cx);
         let was = self.boundary;
         let mut now = was;
         let toggle = |place: Place| {
@@ -4419,6 +4468,8 @@ impl Viewer {
 
     /// Write out the session: what is open and how it is shown.
     pub fn save_session(&mut self, cx: &mut Context<Self>) {
+        // Of the user's own view, not of a moment in a scene.
+        self.end_scene(cx);
         if let Some(json) = self.session_json() {
             let stem = self
                 .structure
@@ -4635,7 +4686,13 @@ impl Viewer {
         if !self.console_open {
             return None;
         }
-        let bottom = if self.frame_count() > 1 { 104. } else { 62. };
+        let bar = self.frame_count() > 1 || self.scenes.is_up();
+        let bottom = match self.scene_caption() {
+            // Over a scene's caption, not on it.
+            Some(_) => 156.,
+            None if bar => 104.,
+            None => 62.,
+        };
         let start = self.console_log.len().saturating_sub(5);
         Some(
             div()
@@ -5001,6 +5058,7 @@ impl Viewer {
     /// goes on, under whatever else moves the view, until its own button
     /// stops it.
     fn halt(&mut self) {
+        self.pause_scene();
         self.spin = None;
         self.spin_task = None;
         self.fly_task = None;
@@ -5020,6 +5078,7 @@ impl Viewer {
                 self.camera = Camera {
                     perspective: self.camera.perspective,
                     slab: self.camera.slab,
+                    haze: self.camera.haze,
                     ..Camera::frame_all(&all)
                 };
             }
@@ -5056,6 +5115,10 @@ impl Viewer {
         }
         if self.scrubbing {
             self.scrub_to(e.position.x, cx);
+            return;
+        }
+        if self.scenes.scrubbing {
+            self.scrub_scene(e.position.x, false, cx);
             return;
         }
         let Some(drag) = self.drag else {
@@ -5105,6 +5168,7 @@ impl Viewer {
             self.persist();
         }
         self.scrubbing = false;
+        self.scenes.scrubbing = false;
         self.sliding = None;
         let was = self.drag.take();
         if let Some(p) = self.press.take() {
@@ -6305,8 +6369,9 @@ impl Viewer {
         } else {
             &Coloring::ALL
         };
-        // Clear of the trajectory bar when there is one.
-        let bottom = if self.frame_count() > 1 { 62. } else { 20. };
+        // Clear of the trajectory's or the scene's bar when there is one.
+        let bar = self.frame_count() > 1 || self.scenes.is_up();
+        let bottom = if bar { 62. } else { 20. };
 
         // A group too wide for a phone-shaped window wraps onto a second
         // line rather than running off both sides.
@@ -6987,6 +7052,9 @@ impl Viewer {
         )
         .debug_selector(|| "movie-record-menu".into())
         .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx)));
+        let scene = item("scene-menu", "Script a scene…".into(), false)
+            .debug_selector(|| "scene-menu".into())
+            .on_click(cx.listener(|this, _, _, cx| this.open_script(cx)));
         menu(200.)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.open = None;
@@ -6994,6 +7062,7 @@ impl Viewer {
             }))
             .child(film)
             .child(record)
+            .child(scene)
     }
 
     /// How far a ray trace has got, the view's or a saved image's, in the
@@ -11165,10 +11234,10 @@ impl Viewer {
                         .child(bar)
                 }))
             })
-            .when(has_structure && self.busy.is_none() && self.frame_count() > 1, |d| {
+            .when(has_structure && self.busy.is_none() && self.frame_count() > 1 && !self.scenes.is_up(), |d| {
                 d.child(self.transport(cx))
             })
-            .when(has_structure && self.busy.is_none() && self.frame_count() <= 1 && !self.narrow, |d| {
+            .when(has_structure && self.busy.is_none() && self.frame_count() <= 1 && !self.narrow && !self.scenes.is_up(), |d| {
                 d.child(
                     div()
                         .absolute()
@@ -11186,7 +11255,10 @@ impl Viewer {
                         )),
                 )
             })
+            .children(self.scene_caption())
+            .children(self.scene_bar(cx))
             .children(self.console_view())
+            .children(self.script_card(cx))
             .children(self.movie_dialog(cx))
             .children(self.shortcut_sheet(cx))
     }
@@ -14983,6 +15055,7 @@ mod ui_tests {
             options,
             legend: None,
             labels: Vec::new(),
+            scene: None,
         };
         let dir = std::env::temp_dir().join(format!("profold-gif-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

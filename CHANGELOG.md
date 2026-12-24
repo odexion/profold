@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Scenes**: a short Python-style script says how the camera moves and what is
+  shown, and plays in the view, with pause, scrubbing and your own view back at
+  the end. *Film › Script a scene…* has an editor and four examples, one of them
+  an action film of 4HHB. The console has `scene`, agents have `run_scene`, and
+  sessions keep the script. ([Reference](docs/scenes.md))
+- **Films of a scene**, from the film dialog or `movie out.mp4 scene=tour.scene`,
+  with motion blur.
+- **The camera** has a field of view apart from its distance, haze, and can go in
+  among the atoms, in scripts.
+
 ## 0.8.0 — 2026-12-24
 
 - **Claude answers in the chat bar**, as Codex does, instead of opening in a

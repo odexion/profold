@@ -49,10 +49,11 @@ pub const HELP: &[(&str, &str)] = &[
     ("save <file.png|.pdb|.cif|.profold>", "save to file without prompting"),
     (
         "movie [<file.mp4|.gif|.webm|.mov|folder> key=value …]",
-        "open the film dialog, or make a film: frames=first:last:every fps= seconds= turn=° rock=° axis=x|y|z smooth= pingpong size=1080p|4k|WxH aa= quality= bg=theme|transparent|#hex counter time dt=2fs scalebar legend=corner legend-title=\"…\" legend-size= legend-box caption=\"…\" caption-at=top|bottom-right|… caption-size=small|large ink=auto|#hex recorded",
+        "open the film dialog, or make a film: frames=first:last:every fps= seconds= turn=° rock=° axis=x|y|z smooth= pingpong size=1080p|4k|WxH aa= quality= bg=theme|transparent|#hex counter time dt=2fs scalebar legend=corner legend-title=\"…\" legend-size= legend-box caption=\"…\" caption-at=top|bottom-right|… caption-size=small|large ink=auto|#hex recorded scene=<file.scene>",
     ),
     ("record, record stop", "record a camera path, for movie … recorded"),
     ("run <script>", "run commands from a script file, one per line"),
+    ("scene [<file.scene>|play|pause|stop|at <seconds>]", "write a scene, a script of what the camera does and what is shown, or play one; movie <file> scene=<file.scene> films it"),
     ("mcp on|off", "let Claude and other MCP clients on this computer drive profold, or stop them"),
     ("undo, redo, help", ""),
 ];
@@ -130,6 +131,10 @@ impl Viewer {
         let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let rest = rest.trim();
         let verb = verb.to_ascii_lowercase();
+        // Whatever is asked for, it is asked of the view as it is now.
+        if !matches!(verb.as_str(), "scene" | "help" | "?") {
+            self.pause_scene();
+        }
         let need = |what: &str| -> Result<()> {
             if rest.is_empty() {
                 bail!("{verb} requires {what}");
@@ -689,6 +694,7 @@ impl Viewer {
                     "pdb" => write_whole(path, write::pdb(&s, |_| true)?.as_bytes())?,
                     "cif" | "mmcif" => write_whole(path, write::mmcif(&s, |_| true).as_bytes())?,
                     "profold" => {
+                        self.end_scene(cx);
                         write_whole(path, self.session_json().unwrap_or_default().as_bytes())?;
                         if let Some(left) = self.session_leaves() {
                             without = format!(", without {left}");
@@ -760,6 +766,7 @@ impl Viewer {
                 self.run_script(lines, cx);
                 format!("ran {rest}")
             }
+            "scene" => self.scene_command(rest, cx)?,
             "mcp" => {
                 let dir = crate::link::dir().ok_or_else(|| anyhow!("there is no home folder"))?;
                 if !rest.is_empty() {

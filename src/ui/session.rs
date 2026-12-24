@@ -20,7 +20,7 @@ use super::{Target, Viewer};
 use crate::formats::{self, write, Format};
 use crate::measure::{self, Measurement};
 use crate::protein::{Cell, LigandPaint, Pae, Property, PropertyColor, Source, Ss, Structure};
-use crate::render::{Camera, Coloring, LayerStyle, Palette, Picked, Repr, Style};
+use crate::render::{Camera, Coloring, Haze, LayerStyle, Palette, Picked, Repr, Style};
 
 /// The extension a session goes by.
 pub const EXTENSION: &str = "profold";
@@ -47,6 +47,15 @@ fn floats<const N: usize>(v: &Value) -> Option<[f32; N]> {
         *x = a.get(i)?.as_f64()? as f32;
     }
     Some(out)
+}
+
+fn haze(v: &Value) -> Option<Haze> {
+    floats::<3>(v).map(|[from, to, strength]| Haze { from, to, strength })
+}
+
+/// What no earlier session has is off.
+fn near(v: &Value) -> f32 {
+    v.as_f64().map_or(0.0, |n| n.max(0.0) as f32)
 }
 
 /// Many numbers in one string, which the file, laid out to be read, would
@@ -270,6 +279,8 @@ impl Viewer {
                 "radius": c.radius,
                 "perspective": c.perspective,
                 "slab": c.slab,
+                "near": c.near,
+                "haze": c.haze.map(|h| [h.from, h.to, h.strength]),
             },
             "repr": self.repr.label(),
             "coloring": self.coloring.label(),
@@ -289,7 +300,8 @@ impl Viewer {
                 json!({
                     "orientation": [o[0][0], o[0][1], o[0][2], o[1][0], o[1][1], o[1][2], o[2][0], o[2][1], o[2][2]],
                     "zoom": c.zoom, "pan": c.pan, "center": c.center, "radius": c.radius,
-                    "perspective": c.perspective, "slab": c.slab,
+                    "perspective": c.perspective, "slab": c.slab, "near": c.near,
+                    "haze": c.haze.map(|h| [h.from, h.to, h.strength]),
                 })
             }).collect::<Vec<_>>(),
             "layers": self.layers.iter().map(|l| json!({
@@ -297,6 +309,7 @@ impl Viewer {
                 "style": l.style.label(),
                 "color": l.color,
             })).collect::<Vec<_>>(),
+            "script": self.scenes.has_script().then_some(&self.scenes.text),
         });
         serde_json::to_string_pretty(&value).ok()
     }
@@ -397,6 +410,8 @@ impl Viewer {
                 radius: cam["radius"].as_f64().unwrap_or(self.camera.radius as f64) as f32,
                 perspective: cam["perspective"].as_bool().unwrap_or(false),
                 slab: floats::<2>(&cam["slab"]),
+                near: near(&cam["near"]),
+                haze: haze(&cam["haze"]),
             };
         }
         let in_range = |i: &Value| i.as_u64().map(|i| i as usize).filter(|&i| i < atoms);
@@ -457,6 +472,8 @@ impl Viewer {
                     radius: c["radius"].as_f64()? as f32,
                     perspective: c["perspective"].as_bool().unwrap_or(false),
                     slab: floats::<2>(&c["slab"]),
+                    near: near(&c["near"]),
+                    haze: haze(&c["haze"]),
                 })
             })
             .collect();
@@ -477,6 +494,10 @@ impl Viewer {
                 style,
                 color: read_rgb(&l["color"]),
             });
+        }
+        // Only put there to be played: opening a file runs nothing.
+        if let Some(script) = v["script"].as_str() {
+            self.take_script(script, None, cx);
         }
         self.rebuild(cx);
         if let Some(ligand) = v["site"].as_u64().map(|r| r as usize) {

@@ -60,6 +60,9 @@ pub const INSTRUCTIONS: &str = "profold is a molecular viewer the user has open 
 /// `## topic: title` is a topic, its first line saying what it is for.
 const GUIDE: &str = include_str!("../docs/agent-guide.md");
 
+/// How scenes are written, for people and agents alike.
+const SCENES: &str = include_str!("../docs/scenes.md");
+
 /// The guide's topics: the word each is asked for by, its title, its text.
 fn topics() -> Vec<(&'static str, &'static str, &'static str)> {
     GUIDE
@@ -76,7 +79,11 @@ fn topics() -> Vec<(&'static str, &'static str, &'static str)> {
 fn guide(topic: Option<&str>) -> String {
     let topics = topics();
     if let Some((_, title, text)) = topics.iter().find(|t| Some(t.0) == topic) {
-        return format!("# {title}\n\n{text}");
+        let more = match topic {
+            Some("scenes") => format!("\n\n{SCENES}"),
+            _ => String::new(),
+        };
+        return format!("# {title}\n\n{text}{more}");
     }
     let mut out = String::from("Topics, to be read with guide and the topic's word:\n");
     for (topic, title, text) in topics {
@@ -246,6 +253,21 @@ pub fn tools() -> Value {
                 "required": ["commands"], "additionalProperties": false
             },
             "annotations": hints("Run console commands", false, false, true)
+        },
+        {
+            "name": "run_scene",
+            "title": "Run a scene",
+            "description": "Run a scene and play it in the window: a script in a small part of Python that says how the camera moves and what is shown, moment by moment, as in `reset()`, `orbit(360, seconds=8)`, `focus(\"ligand\", 2)`, `show(\"cartoon\", \"color chain\")`. Read the guide's scenes topic before writing one. Give either the script itself or the path of a file. Answers with how long it is and what it printed, or the line where it went wrong. The script is then in the tab: `scene at 3.5` with run_command holds it at a moment for picture to look at, `scene stop` gives the user their own view back, and `movie /path/film.mp4 scene` with save_files films it. It replaces the script the tab has.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string", "description": "The script, all of it, with its line breaks." },
+                    "path": { "type": "string", "description": "Or the file it is in." },
+                    "tab": tab
+                },
+                "additionalProperties": false
+            },
+            "annotations": hints("Run a scene", false, false, false)
         },
         {
             "name": "save_files",
@@ -692,7 +714,10 @@ fn checked(name: &str, args: &Value) -> Result<Map<String, Value>> {
         let rule = &schema["properties"][key];
         let fits = match rule["type"].as_str() {
             Some("boolean") => v.is_boolean(),
-            Some("string") => rule["enum"].as_array().is_some_and(|all| all.contains(v)),
+            Some("string") => match rule["enum"].as_array() {
+                Some(all) => all.contains(v),
+                None => v.as_str().is_some_and(|t| !t.trim().is_empty()),
+            },
             Some("integer") => v.as_u64().is_some_and(|n| {
                 n >= rule["minimum"].as_u64().unwrap_or(0)
                     && n <= rule["maximum"].as_u64().unwrap_or(u64::MAX)
@@ -713,6 +738,7 @@ fn rule_words(rule: &Value) -> String {
     match rule["type"].as_str() {
         Some("boolean") => "true or false".into(),
         Some("array") => "a list of strings, at least one".into(),
+        Some("string") if rule["enum"].is_null() => "some text".into(),
         Some("string") => {
             let all: Vec<&str> = rule["enum"]
                 .as_array()
@@ -998,6 +1024,7 @@ pub mod tests {
                 "trajectories",
                 "assemblies",
                 "save",
+                "scenes",
                 "limits"
             ]
         );
@@ -1008,8 +1035,9 @@ pub mod tests {
             assert!(text.lines().next().unwrap().ends_with('.'), "{word}");
             assert_eq!(text.lines().nth(1), Some(""), "{word}");
             // Well within what clients take from a tool.
-            assert!(text.len() < 16_000, "{word} is {} long", text.len());
-            assert!(guide(Some(word)).ends_with(text));
+            let given = guide(Some(word));
+            assert!(given.len() < 16_000, "{word} is {} long", given.len());
+            assert!(given.contains(text));
         }
         assert!(list.len() < 2000);
         // It needs no window, nor to be let in.
