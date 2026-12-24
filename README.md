@@ -476,17 +476,19 @@ name beside it chooses who answers, and is remembered.
   browser, on OpenAI's own page. What you ask next goes on from there; *Stop*
   ends an answer and *New chat* starts over. It uses a small model unless you
   choose another in the same menu.
-- **Claude opens in your terminal**, with your question already asked: Claude
-  Code as you installed it, on the login it has. profold connects it the first
-  time.
+- **Claude answers in profold too**, through
+  [Claude Code](https://claude.com/claude-code) as you installed it, on the login
+  it has. If it is signed out, *Sign in to Claude* has Claude Code open its own
+  sign-in page in your browser, and your question goes on from there. It uses
+  Sonnet unless you choose Haiku or Opus in the same menu.
 
-Codex here gets profold's own tools and nothing else: no shell, no files, none of
+Either gets profold's own tools here and nothing else: no shell, no files, none of
 your other MCP servers or settings. It asks you in the window before it writes a
 file, and again before it replaces one.
 
 Asking from the bar opens this window to the one that answers and to no other
-program, whether or not the switch under **Connect** is on: Codex while it
-answers, Claude until you close the window or click *End its access*.
+program, only while it answers, whether or not the switch under **Connect** is
+on.
 
 <details>
 <summary>What is kept, and where</summary>
@@ -498,6 +500,8 @@ answers, Claude until you close the window or click *End its access*.
   your password.
 - **What you asked Codex** is kept by Codex in `~/.profold/codex`, apart from
   your own Codex. *New chat* deletes the chat it leaves.
+- **What you asked Claude** is kept by Claude Code among its own chats, under the
+  folder `~/.profold/claude/empty`, for as long as it keeps any chat.
 - **Your Claude login** is Claude Code's own. profold never asks for it, sees it
   or keeps it. The same goes for the login in Codex, Claude Desktop or Claude
   Code when you connect them as below.
@@ -744,7 +748,7 @@ cargo test --release readme_gallery -- --ignored
 | [`search.rs`](src/search.rs) | Search by name or gene across the PDB, UniProt and PubChem, and the ranking |
 | [`mcp.rs`](src/mcp.rs), [`link.rs`](src/link.rs), [`ui/remote.rs`](src/ui/remote.rs) | The MCP server, its line to the running window, and what the window does with it |
 | [`connect.rs`](src/connect.rs), [`ui/agents.rs`](src/ui/agents.rs) | Registering it with Claude and Codex, and the Connect menu |
-| [`chat/`](src/chat/), [`ui/chat.rs`](src/ui/chat.rs) | The chat bar: signing in with ChatGPT, the Codex it runs, and Claude in a terminal |
+| [`chat/`](src/chat/), [`ui/chat.rs`](src/ui/chat.rs) | The chat bar: signing in with ChatGPT, and the Codex and Claude Code it runs |
 | [`plugins/simplefold/`](src/plugins/simplefold/) | The folding plugin: jobs, settings, and the SimpleFold subprocess |
 | [`ui/`](src/ui/) | The GPUI views: the tabbed window, and the viewer each tab is |
 

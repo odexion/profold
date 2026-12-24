@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0 — 2026-12-24
+
+- **Claude answers in the chat bar**, as Codex does, instead of opening in a
+  terminal: Claude Code as you installed it, on the login it has, with profold's
+  tools and nothing else. It asks before it saves or replaces a file. Choose
+  Sonnet, Haiku or Opus in the bar's menu. profold never sees your Claude login;
+  if Claude Code is signed out, *Sign in to Claude* has it open its own page in
+  your browser.
+- **Lines in the chat no longer run into each other** when an answer wraps, or
+  are cut off at the foot.
+- **Opened by an agent**, profold no longer hands that agent's own settings to the
+  Claude Code it starts, which kept it from being signed in to.
+
 ## 0.7.0 — 2026-12-24
 
 ### Claude and Codex

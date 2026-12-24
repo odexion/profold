@@ -75,7 +75,8 @@ pub fn listen(window: WindowHandle<Workspace>, cx: &mut App) {
     .detach();
 }
 
-/// Do what comes to `inbox`. From the chat bar's Codex, `chat` is the bar:
+/// Do what comes to `inbox`. From who answers in the chat bar, `chat` is
+/// the bar:
 /// it says whether anything may be done now, and the user is asked there
 /// before a file is written.
 pub async fn serve(
@@ -140,7 +141,7 @@ async fn answer(
                 viewer,
                 job,
                 cwd: match chat {
-                    // The chat's Codex is nowhere in particular.
+                    // Who answers in the chat is nowhere in particular.
                     Some(_) => dirs::download_dir().or_else(dirs::home_dir),
                     None => job.ask["cwd"].as_str().map(PathBuf::from),
                 },

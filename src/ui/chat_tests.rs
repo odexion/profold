@@ -93,6 +93,7 @@ fn what_is_chosen_is_remembered() {
         agent: Agent::Claude,
         hidden: true,
         model: Some("gpt-9-luna".into()),
+        claude_model: Some("haiku".into()),
         welcomed: true,
     };
     assert_eq!(Kept::from_json(&kept.to_json()), kept);
@@ -101,25 +102,46 @@ fn what_is_chosen_is_remembered() {
 }
 
 #[gpui::test]
-fn claude_is_opened_elsewhere_with_the_window_for_it_alone(cx: &mut TestAppContext) {
+fn without_claude_it_says_where_to_get_it_and_signed_out_where_to_sign_in(cx: &mut TestAppContext) {
     let (_, chat, cx) = open(cx);
     chat.update(cx, |c, cx| c.choose(Agent::Claude, cx));
     ask(&chat, cx, "open 4HHB");
-    chat.read_with(cx, |c, _| {
-        assert!(c.claude.is_some() && c.free());
-        assert!(c.talk.is_none() && c.codex.is_none());
-        assert!(matches!(&c.lines[1], Line::Note { wrong: false, acts, .. }
-            if acts == &[Act::EndClaude]));
-    });
-    // The user can take the window back.
-    click(cx, "chat-End its access");
-    assert!(chat.read_with(cx, |c, _| c.claude.is_none()));
+    let last = |cx: &mut VisualTestContext| match chat.read_with(cx, |c, _| c.lines.last().cloned())
+    {
+        Some(Line::Note { text, acts, .. }) => (text, acts),
+        other => panic!("{other:?}"),
+    };
+    let (text, acts) = last(cx);
+    assert!(text.contains("installed"));
+    assert_eq!(acts, [Act::GetClaude, Act::Again]);
 
-    // With no terminal, the question is there to paste.
-    ask(&chat, cx, "no terminal");
-    chat.read_with(cx, |c, _| assert!(c.claude.is_none()));
-    let copied = cx.read_from_clipboard().and_then(|c| c.text());
-    assert_eq!(copied.as_deref(), Some("In profold: no terminal"));
+    // Claude Code signs in by itself, and is then asked again.
+    chat.update(cx, |c, cx| {
+        c.hear(Event::Failed(Trouble::ClaudeSignedOut), cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(last(cx).1, [Act::SignInClaude, Act::Again]);
+    click(cx, "chat-Sign in to Claude");
+    let (text, acts) = last(cx);
+    assert!(text.contains("installed"));
+    assert_eq!(acts, [Act::GetClaude, Act::Again]);
+}
+
+#[gpui::test]
+fn each_has_models_of_its_own(cx: &mut TestAppContext) {
+    let (_, chat, cx) = open(cx);
+    chat.update(cx, |c, cx| {
+        c.choose(Agent::Claude, cx);
+        assert_eq!(c.claude_model(), "sonnet");
+        c.kept.model = Some("gpt-9-luna".into());
+        c.choose_claude_model("haiku", cx);
+        assert_eq!(c.claude_model(), "haiku");
+        assert_eq!(c.kept.model.as_deref(), Some("gpt-9-luna"));
+        // One no longer offered gives way to the usual one.
+        c.kept.claude_model = Some("claude-1".into());
+        assert_eq!(c.claude_model(), "sonnet");
+    });
 }
 
 #[gpui::test]
@@ -196,7 +218,7 @@ fn an_answer_is_shown_as_it_comes(cx: &mut TestAppContext) {
     }
 }
 
-/// Ask the window something as the chat's Codex does, from another thread.
+/// Ask the window something as who answers in the chat does, from another thread.
 fn call(key: &str, tool: &str, args: Value) -> mpsc::Receiver<Value> {
     let (tx, rx) = mpsc::channel();
     let ask = json!({ "tool": tool, "args": args });
@@ -299,4 +321,70 @@ fn codex_may_use_the_window_while_it_answers_and_files_are_the_users_to_allow(
     // The chat over, there is no way in left.
     drop((listener, work));
     assert!(link::reach(&key).is_none());
+}
+
+/// However a line wraps, it keeps to its own place: nothing said is drawn
+/// over what was done before it, or cut off below.
+#[gpui::test]
+fn no_line_runs_into_another(cx: &mut TestAppContext) {
+    const LINES: [(&str, &str); 6] = [
+        ("chat-line-0", "chat-words-0"),
+        ("chat-line-1", "chat-words-1"),
+        ("chat-line-2", "chat-words-2"),
+        ("chat-line-3", "chat-words-3"),
+        ("chat-line-4", "chat-words-4"),
+        ("chat-line-5", "chat-words-5"),
+    ];
+    let (_, chat, cx) = open(cx);
+    let step = |n: usize| Line::Step {
+        id: format!("s{n}"),
+        text: "open 4HHB · reset · color secondary · sticks resn HEM ".repeat(n),
+        went: Went::Well,
+    };
+    for words in 1..60 {
+        let wide = 380. + (words * 37 % 800) as f32;
+        cx.simulate_resize(size(px(wide), px(760.)));
+        let text = "I made three new tabs, and yours is as it was: "
+            .split_inclusive(' ')
+            .cycle()
+            .take(words)
+            .collect::<String>();
+        chat.update(cx, |c, cx| {
+            c.open = true;
+            c.lines = vec![
+                Line::Asked(text.clone()),
+                step(1),
+                step(4),
+                Line::Welcome,
+                Line::Note {
+                    text: text.clone(),
+                    wrong: true,
+                    acts: vec![Act::Again],
+                },
+                Line::Said {
+                    id: "m".into(),
+                    text: format!("{text}\n- one: {text}\n\n{text}"),
+                },
+            ];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut above = px(-10_000.);
+        for (i, (line, words)) in LINES.into_iter().enumerate() {
+            let line = cx.debug_bounds(line).unwrap();
+            let words = cx.debug_bounds(words).unwrap();
+            assert!(line.top() >= above, "at {wide}: line {i}");
+            above = line.bottom();
+            assert!(
+                line.right() <= px(wide - 15.)
+                    && line.size.width <= px(728.5)
+                    && words.right() <= line.right() + px(0.5),
+                "at {wide}, line {i}: {words:?} in {line:?} is too wide"
+            );
+            assert!(
+                words.top() >= line.top() - px(0.5) && words.bottom() <= line.bottom() + px(0.5),
+                "at {wide}, line {i}: {words:?} is not within {line:?}"
+            );
+        }
+    }
 }

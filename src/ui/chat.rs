@@ -2,9 +2,9 @@
 //! what the window should do, and over it, once something has been asked,
 //! what came of it.
 //!
-//! Codex answers here (`chat/codex.rs`); Claude is opened in a terminal of
-//! its own (`chat/terminal.rs`). Either is given a key to this window alone,
-//! and the switch that lets other programs in stays as the user has it.
+//! Codex (`chat/codex.rs`) or Claude (`chat/claude.rs`) answers. Either is
+//! given a key to this window alone, and the switch that lets other programs
+//! in stays as the user has it.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +20,8 @@ use super::app::{divide, item, menu, remote, swallow};
 use super::input::{InputEvent, TextInput};
 use super::workspace::Workspace;
 use crate::chat::chatgpt::{Accounts, Model, Who, USAGE};
+use crate::chat::claude;
 use crate::chat::codex::{Event, Setup, Talk, Trouble, Went};
-use crate::chat::terminal;
 use crate::connect::{self, Client};
 use crate::link::{Inbox, Listener, Queue};
 use crate::{settings, theme};
@@ -54,6 +54,7 @@ struct Kept {
     hidden: bool,
     /// The Codex model chosen, if one was.
     model: Option<String>,
+    claude_model: Option<String>,
     /// That the ChatGPT plan is what is used has been said.
     welcomed: bool,
 }
@@ -75,6 +76,7 @@ impl Kept {
             },
             hidden: v["hidden"] == true,
             model: v["model"].as_str().map(str::to_string),
+            claude_model: v["claude_model"].as_str().map(str::to_string),
             welcomed: v["welcomed"] == true,
         }
     }
@@ -84,6 +86,7 @@ impl Kept {
             "agent": self.agent.label().to_lowercase(),
             "hidden": self.hidden,
             "model": self.model,
+            "claude_model": self.claude_model,
             "welcomed": self.welcomed,
         })
     }
@@ -110,9 +113,9 @@ enum Act {
     Again,
     GetCodex,
     GetClaude,
+    /// Have Claude Code sign in, in the browser.
+    SignInClaude,
     NewChat,
-    /// Take the window back from Claude.
-    EndClaude,
 }
 
 impl Act {
@@ -124,8 +127,8 @@ impl Act {
             Act::Again => "Try again",
             Act::GetCodex => "Get Codex ↗",
             Act::GetClaude => "Get Claude Code ↗",
+            Act::SignInClaude => "Sign in to Claude",
             Act::NewChat => "New chat",
-            Act::EndClaude => "End its access",
         }
     }
 }
@@ -154,15 +157,13 @@ enum Line {
 #[derive(PartialEq, Debug)]
 enum State {
     Idle,
-    /// Codex is on it: what it is about, and whether it was told to stop.
+    /// It is being answered: what it is about, and whether it was told to stop.
     Working(&'static str, bool),
     SigningIn,
     SigningOut,
-    /// Claude is being connected and opened.
-    Opening,
 }
 
-/// A file Codex would write, for the user to allow or not.
+/// A file Codex or Claude would write, for the user to allow or not.
 struct Saving {
     path: PathBuf,
     /// There is one there already.
@@ -188,10 +189,11 @@ pub struct Chat {
     before: Option<String>,
     models: Vec<Model>,
     model: Option<String>,
-    talk: Option<Talk>,
-    /// The line Codex reaches this window by, and Claude's.
-    codex: Option<Way>,
-    claude: Option<Way>,
+    /// The chats with either, and the line each reaches this window by.
+    codex: Option<(Talk, Way)>,
+    claude: Option<(claude::Talk, Way)>,
+    /// Who was asked last.
+    asked: Agent,
     cancel: Arc<AtomicBool>,
     /// The last question, to be asked again, or for the first time once
     /// signed in; and whether it is waiting for that.
@@ -247,9 +249,9 @@ impl Chat {
             before: None,
             models: Vec::new(),
             model: None,
-            talk: None,
             codex: None,
             claude: None,
+            asked: Agent::Codex,
             cancel: Arc::default(),
             last: String::new(),
             waiting: false,
@@ -305,7 +307,7 @@ impl Chat {
     }
 
     fn choose_model(&mut self, slug: String, cx: &mut Context<Self>) {
-        if let Some(talk) = &self.talk {
+        if let Some((talk, _)) = &self.codex {
             talk.model(slug.clone());
         }
         self.model = Some(slug.clone());
@@ -355,8 +357,9 @@ impl Chat {
     /// Put the last question to Codex, starting it if need be.
     fn ask_codex(&mut self, cx: &mut Context<Self>) {
         self.waiting = false;
+        self.asked = Agent::Codex;
         self.state = State::Working("Thinking", false);
-        if let Some(talk) = &self.talk {
+        if let Some((talk, _)) = &self.codex {
             talk.ask(self.last.clone());
             return;
         }
@@ -409,20 +412,24 @@ impl Chat {
     /// Start Codex on the last question, with a line to this window that
     /// ends when the chat does.
     fn begin(&mut self, mut setup: Setup, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        let inbox = Arc::<Inbox>::default();
-        let (listener, key) = Listener::private(inbox.clone())?;
+        let (way, key) = self.way(cx)?;
         setup.key = key;
-        let (window, gate) = (self.window, cx.weak_entity());
-        let work = cx.spawn(async move |_, cx| remote::serve(window, inbox, Some(gate), cx).await);
-        self.codex = Some(Way(listener, work));
-
         let events = Arc::<Queue<Event>>::default();
         let model = self.kept.model.clone();
         let talk = Talk::start(setup, model, events.clone());
         talk.ask(self.last.clone());
-        self.talk = Some(talk);
+        self.codex = Some((talk, way));
         self.follow(events, cx);
         Ok(())
+    }
+
+    /// A way in to this window for the bar's own use, and the key to it.
+    fn way(&self, cx: &mut Context<Self>) -> anyhow::Result<(Way, String)> {
+        let inbox = Arc::<Inbox>::default();
+        let (listener, key) = Listener::private(inbox.clone())?;
+        let (window, gate) = (self.window, cx.weak_entity());
+        let work = cx.spawn(async move |_, cx| remote::serve(window, inbox, Some(gate), cx).await);
+        Ok((Way(listener, work), key))
     }
 
     /// Show what comes of it, as it comes.
@@ -473,6 +480,7 @@ impl Chat {
                 });
                 match there {
                     Some(now) => *now = went,
+                    None if text.is_empty() => {}
                     None => self.lines.push(Line::Step { id, text, went }),
                 }
             }
@@ -499,6 +507,7 @@ impl Chat {
                             Trouble::Limit => &[Act::Usage, Act::Again],
                             Trouble::NotAllowed => &[Act::Usage],
                             Trouble::TooLong => &[Act::NewChat],
+                            Trouble::ClaudeSignedOut => &[Act::SignInClaude, Act::Again],
                             _ => &[Act::Again],
                         };
                         self.note(trouble.words(), true, acts);
@@ -531,10 +540,11 @@ impl Chat {
                 if let Some(s) = &mut self.saving {
                     s.may = Some(false);
                 }
-                match &self.talk {
-                    Some(talk) => talk.stop(),
+                match (self.asked, &self.codex, &self.claude) {
+                    (Agent::Codex, Some((talk, _)), _) => talk.stop(),
+                    (Agent::Claude, _, Some((talk, _))) => talk.stop(),
                     // Still being looked for.
-                    None => self.end_chat(),
+                    _ => self.end_chat(),
                 }
             }
             State::SigningIn => self.cancel.store(true, Ordering::SeqCst),
@@ -543,7 +553,7 @@ impl Chat {
         cx.notify();
     }
 
-    /// Whether Codex may use the window now: while it answers, and not once
+    /// Whether who answers may use the window now: while it answers, and not once
     /// it is told to stop.
     pub fn lets_in(&self) -> bool {
         matches!(self.state, State::Working(_, false))
@@ -578,11 +588,11 @@ impl Chat {
         cx.notify();
     }
 
-    /// End Codex and its line to the window. What was said stays.
+    /// End the chats and their lines to the window. What was said stays.
     fn end_chat(&mut self) {
         self.chat += 1;
-        self.talk = None;
         self.codex = None;
+        self.claude = None;
         self.waiting = false;
         self.over();
     }
@@ -629,12 +639,7 @@ impl Chat {
                 this.look();
                 match done {
                     Ok(true) => {
-                        // Back from the browser, to where it was asked.
-                        cx.activate(true);
-                        let window = this.window;
-                        cx.defer(move |cx| {
-                            let _ = window.update(cx, |_, w, _| w.activate_window());
-                        });
+                        this.come_back(cx);
                         if !this.kept.welcomed {
                             this.kept.welcomed = true;
                             this.kept.save();
@@ -694,61 +699,116 @@ impl Chat {
 
     // -- Claude --------------------------------------------------------------
 
-    /// Open Claude Code in a terminal with the last question asked, and a
-    /// line to this window that lasts until the window closes or the user
-    /// ends it.
+    /// Put the last question to Claude, looking for it first if need be.
     fn ask_claude(&mut self, cx: &mut Context<Self>) {
-        self.state = State::Opening;
-        let inbox = Arc::<Inbox>::default();
-        let (listener, key) = match Listener::private(inbox.clone()) {
-            Ok(made) => made,
-            Err(e) => {
-                self.state = State::Idle;
-                return self.note(format!("{e:#}"), true, &[Act::Again]);
-            }
-        };
-        let window = self.window;
-        let doing = cx.spawn(async move |_, cx| remote::serve(window, inbox, None, cx).await);
-        let way = Way(listener, doing);
-        let typed = self.last.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { open_claude(&typed, &key) });
+        self.waiting = false;
+        self.asked = Agent::Claude;
+        self.state = State::Working("Thinking", false);
+        if let Some((talk, _)) = &self.claude {
+            talk.ask(self.last.clone());
+            return;
+        }
+        let chat = self.chat;
+        let found = cx.background_executor().spawn(async { find_claude() });
         cx.spawn(async move |this, cx| {
-            let done = work.await;
+            let found = found.await;
             let _ = this.update(cx, |this, cx| {
-                this.state = State::Idle;
-                match done {
-                    Ok(true) => {
-                        this.claude = Some(way);
-                        this.note(
-                            "Claude Code is answering in your terminal, and can use this window \
-                             until you close it.",
-                            false,
-                            &[Act::EndClaude],
-                        );
-                    }
-                    Ok(false) => {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(terminal::question(
-                            &this.last,
-                        )));
-                        this.note(
-                            format!(
-                                "No terminal could be opened. The question is copied: turn on \
-                                 “Let them use this window” under Connect, run `{}` in a \
-                                 terminal, and paste it.",
-                                terminal::COMMAND
-                            ),
-                            true,
-                            &[Act::Again],
-                        );
-                    }
-                    Err(e) => this.note(format!("{e:#}"), true, &[Act::GetClaude, Act::Again]),
+                if this.chat != chat {
+                    return;
+                }
+                let begun = match found {
+                    Err(e) => Err((e, vec![Act::GetClaude, Act::Again])),
+                    Ok(setup) => this
+                        .begin_claude(setup, cx)
+                        .map_err(|e| (e, vec![Act::Again])),
+                };
+                if let Err((e, acts)) = begun {
+                    this.state = State::Idle;
+                    this.note(format!("{e:#}"), true, &acts);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn begin_claude(
+        &mut self,
+        mut setup: claude::Setup,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let (way, key) = self.way(cx)?;
+        setup.key = key;
+        let events = Arc::<Queue<Event>>::default();
+        let talk = claude::Talk::start(setup, self.claude_model().into(), events.clone());
+        talk.ask(self.last.clone());
+        self.claude = Some((talk, way));
+        self.follow(events, cx);
+        Ok(())
+    }
+
+    fn claude_model(&self) -> &'static str {
+        let kept = self.kept.claude_model.as_deref();
+        let known = claude::MODELS.iter().find(|(m, _)| Some(*m) == kept);
+        known.unwrap_or(&claude::MODELS[0]).0
+    }
+
+    fn choose_claude_model(&mut self, model: &'static str, cx: &mut Context<Self>) {
+        if let Some((talk, _)) = &self.claude {
+            talk.model(model.into());
+        }
+        self.kept.claude_model = Some(model.into());
+        self.kept.save();
+        self.menu = false;
+        cx.notify();
+    }
+
+    /// Have Claude Code sign the user in, and then ask it again.
+    fn sign_in_claude(&mut self, cx: &mut Context<Self>) {
+        if !self.free() {
+            return;
+        }
+        self.state = State::SigningIn;
+        self.cancel = Arc::default();
+        let (cancel, chat) = (self.cancel.clone(), self.chat);
+        let work = cx
+            .background_executor()
+            .spawn(async move { sign_in_claude(&cancel) });
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.chat != chat {
+                    return;
+                }
+                this.state = State::Idle;
+                match done {
+                    Ok(true) => {
+                        this.come_back(cx);
+                        if this.kept.agent == Agent::Claude && !this.last.is_empty() {
+                            this.ask_claude(cx);
+                        }
+                    }
+                    Ok(false) => this.note("Not signed in.", false, &[Act::SignInClaude]),
+                    Err(e) => this.note(
+                        format!("{e:#}. You can also run `claude auth login` in a terminal."),
+                        true,
+                        &[Act::SignInClaude, Act::Again],
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Back from the browser, to where it was asked.
+    fn come_back(&self, cx: &mut Context<Self>) {
+        cx.activate(true);
+        let window = self.window;
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, w, _| w.activate_window());
+        });
     }
 
     fn act(&mut self, act: Act, cx: &mut Context<Self>) {
@@ -759,10 +819,7 @@ impl Chat {
             Act::GetCodex => cx.open_url(Client::Codex.site()),
             Act::GetClaude => cx.open_url(Client::ClaudeCode.site()),
             Act::NewChat => self.new_chat(cx),
-            Act::EndClaude => {
-                self.claude = None;
-                self.note("Claude can no longer use this window.", false, &[]);
-            }
+            Act::SignInClaude => self.sign_in_claude(cx),
             Act::Again if self.free() => match self.kept.agent {
                 Agent::Codex => self.ask_codex(cx),
                 Agent::Claude => self.ask_claude(cx),
@@ -789,19 +846,32 @@ fn find_codex() -> anyhow::Result<Setup> {
     })
 }
 
-/// Connect Claude Code and open it. False where there is no terminal.
-fn open_claude(typed: &str, key: &str) -> anyhow::Result<bool> {
+/// Claude Code and what it is started with, but for the key.
+fn find_claude() -> anyhow::Result<claude::Setup> {
     if cfg!(test) {
-        return Ok(typed != "no terminal");
+        anyhow::bail!("Claude Code does not seem to be installed");
     }
-    let claude = connect::program("claude", Client::ClaudeCode)?;
-    connect::connect(Client::ClaudeCode)?;
-    Ok(terminal::open(&claude, typed, key).is_ok())
+    let home = || anyhow::anyhow!("there is no home folder");
+    Ok(claude::Setup {
+        program: connect::program("claude", Client::ClaudeCode)?,
+        path: connect::search_path().clone(),
+        home: settings::file("claude").ok_or_else(home)?,
+        profold: connect::own_path()?,
+        key: String::new(),
+    })
+}
+
+fn sign_in_claude(cancel: &AtomicBool) -> anyhow::Result<bool> {
+    if cfg!(test) {
+        return Ok(true);
+    }
+    let program = connect::program("claude", Client::ClaudeCode)?;
+    claude::sign_in(&program, connect::search_path(), cancel)
 }
 
 // -- how it looks ------------------------------------------------------------
 
-/// Codex writes Markdown now and then, told not to or not.
+/// They write Markdown now and then, told not to or not.
 fn bare(text: &str) -> String {
     text.trim().replace("**", "").replace('`', "")
 }
@@ -903,55 +973,71 @@ impl Chat {
 
     fn line(&self, i: usize, line: &Line, cx: &mut Context<Self>) -> gpui::AnyElement {
         match line {
+            // Each column settles the width of the next, as below.
             Line::Asked(text) => div()
                 .flex()
-                .justify_end()
+                .flex_col()
                 .pt(px(if i == 0 { 0. } else { 6. }))
+                .w_full()
+                .pl(px(96.))
                 .child(
-                    div()
-                        .max_w(gpui::relative(0.85))
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(9.))
-                        .bg(theme::sunken())
-                        .text_size(px(12.))
-                        .line_height(px(17.))
-                        .text_color(theme::ink())
-                        .child(text.clone()),
+                    div().w_full().flex().flex_col().items_end().child(
+                        div()
+                            .debug_selector(|| format!("chat-words-{i}"))
+                            .max_w_full()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(9.))
+                            .bg(theme::sunken())
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(theme::ink())
+                            .child(text.clone()),
+                    ),
                 )
                 .into_any_element(),
             Line::Said { text, .. } => {
                 let copy = bare(text);
                 let last = i + 1 == self.lines.len() && self.free();
+                // Columns of a set width, and no row with the button in it:
+                // else its height is taken before the words are wrapped.
                 div()
+                    .relative()
+                    .w_full()
                     .flex()
-                    .items_end()
-                    .gap(px(8.))
+                    .flex_col()
+                    .when(last, |d| d.pr(px(48.)))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .debug_selector(|| format!("chat-words-{i}"))
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(theme::text())
                             .child(copy.clone()),
                     )
                     .when(last, |d| {
-                        d.child(link(("copy", i), "Copy").on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
-                        }))
+                        d.child(div().absolute().right_0().bottom_0().child(
+                            link(("copy", i), "Copy").on_click(move |_, _, cx| {
+                                let copy = gpui::ClipboardItem::new_string(copy.clone());
+                                cx.write_to_clipboard(copy);
+                            }),
+                        ))
                     })
                     .into_any_element()
             }
             Line::Step { text, went, .. } => div()
+                .relative()
+                .w_full()
                 .flex()
-                .gap(px(7.))
+                .flex_col()
+                .pl(px(16.))
                 .text_size(px(10.5))
                 .line_height(px(15.))
                 .child(
                     div()
-                        .flex_none()
-                        .w(px(9.))
+                        .absolute()
+                        .left_0()
+                        .top_0()
                         .text_color(match went {
                             Went::Badly => theme::danger(),
                             _ => theme::faint(),
@@ -964,8 +1050,7 @@ impl Chat {
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .debug_selector(|| format!("chat-words-{i}"))
                         .font_family(theme::MONO)
                         .text_color(theme::muted())
                         .line_clamp(2)
@@ -975,10 +1060,11 @@ impl Chat {
             Line::Note { text, wrong, acts } => div()
                 .flex()
                 .flex_col()
-                .items_start()
+                .w_full()
                 .gap(px(6.))
                 .child(
                     div()
+                        .debug_selector(|| format!("chat-words-{i}"))
                         .text_size(px(11.5))
                         .line_height(px(17.))
                         .text_color(match wrong {
@@ -1000,9 +1086,11 @@ impl Chat {
                 .child(logo(theme::ink()))
                 .child(
                     div()
+                        .debug_selector(|| format!("chat-words-{i}"))
                         .flex()
                         .flex_col()
                         .items_start()
+                        .flex_1()
                         .min_w_0()
                         .gap(px(4.))
                         .child(
@@ -1041,7 +1129,7 @@ impl Chat {
         }
     }
 
-    /// What Codex would write, and the user's say in it.
+    /// What would be written, and the user's say in it.
     fn save_card(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let saving = self.saving.as_ref().filter(|s| s.may.is_none())?;
         let answer = |may: bool| {
@@ -1069,8 +1157,8 @@ impl Chat {
                 })
                 .child(div().text_size(px(11.5)).text_color(theme::ink()).child(
                     match saving.over {
-                        true => "Replace this? There is one there already.",
-                        false => "Codex wants to save a file:",
+                        true => "Replace this? There is one there already.".to_string(),
+                        false => format!("{} wants to save a file:", self.asked.label()),
                     },
                 ))
                 .child(
@@ -1096,26 +1184,34 @@ impl Chat {
         )
     }
 
-    fn working(&self) -> Option<&'static str> {
+    fn working(&self) -> Option<String> {
         match self.state {
-            State::Working(_, true) => Some("Stopping…"),
+            State::Working(_, true) => Some("Stopping…".into()),
             _ if self.saving.is_some() => None,
-            State::Working("Thinking", _) => Some("Thinking…"),
-            State::Working(..) => Some("Trying to reach ChatGPT again…"),
-            State::SigningIn => Some("Waiting for you to sign in, in your browser…"),
-            State::SigningOut => Some("Signing out…"),
-            State::Opening => Some("Opening Claude Code…"),
+            State::Working(what, _) => Some(format!("{what}…")),
+            State::SigningIn => Some("Waiting for you to sign in, in your browser…".into()),
+            State::SigningOut => Some("Signing out…".into()),
             State::Idle => None,
         }
     }
 
-    /// What was asked and what came of it, `tall` high.
-    fn thread(&self, tall: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    /// What was asked and what came of it, `tall` high in a window so wide.
+    fn thread(&self, window: gpui::Pixels, tall: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        // Told in pixels: a share of the window, held to a most, would have
+        // the lines wrapped to one width and given the height of another.
+        let wide = window.min(px(760.));
         let lines: Vec<_> = self
             .lines
             .iter()
             .enumerate()
-            .map(|(i, l)| self.line(i, l, cx))
+            .map(|(i, l)| {
+                div()
+                    .debug_selector(|| format!("chat-line-{i}"))
+                    .w(wide - px(32.))
+                    .flex()
+                    .flex_col()
+                    .child(self.line(i, l, cx))
+            })
             .collect();
         div()
             .id("chat-thread")
@@ -1136,8 +1232,7 @@ impl Chat {
                             .flex()
                             .flex_col()
                             .gap(px(7.))
-                            .w_full()
-                            .max_w(px(760.))
+                            .w(wide)
                             .mx_auto()
                             .px(px(16.))
                             .pt(px(30.))
@@ -1199,8 +1294,8 @@ impl Chat {
             .on_click(cx.listener(move |this, _, _, cx| this.choose(agent, cx)))
         };
         let rows = [
-            agent("chat-codex", Agent::Codex, "· answers here"),
-            agent("chat-claude", Agent::Claude, "· opens your terminal"),
+            agent("chat-codex", Agent::Codex, "· your ChatGPT plan"),
+            agent("chat-claude", Agent::Claude, "· your Claude Code"),
         ];
         let codex = self.kept.agent == Agent::Codex;
         let mut list = menu(230.)
@@ -1217,6 +1312,16 @@ impl Chat {
                     let on = self.model.as_ref() == Some(&m.slug);
                     item(("chat-model", i), m.name.clone(), on).on_click(
                         cx.listener(move |this, _, _, cx| this.choose_model(slug.clone(), cx)),
+                    )
+                }));
+        }
+        if !codex {
+            let now = self.claude_model();
+            list = list
+                .child(divide())
+                .children(claude::MODELS.map(|(model, name)| {
+                    item(model, name.into(), now == model).on_click(
+                        cx.listener(move |this, _, _, cx| this.choose_claude_model(model, cx)),
                     )
                 }));
         }
@@ -1306,7 +1411,9 @@ impl Render for Chat {
             .w_full()
             .text_color(theme::text())
             .on_mouse_down(MouseButton::Left, swallow)
-            .when(open && !over, |d| d.child(self.thread(tall, cx)))
+            .when(open && !over, |d| {
+                d.child(self.thread(size.width, tall, cx))
+            })
             .when(open && over, |d| {
                 d.child(
                     div().absolute().top(px(-tall)).left_0().w_full().child(
@@ -1315,7 +1422,7 @@ impl Render for Chat {
                                 .occlude()
                                 .w(size.width)
                                 .shadow_lg()
-                                .child(self.thread(tall, cx)),
+                                .child(self.thread(size.width, tall, cx)),
                         )
                         .with_priority(1),
                     ),

@@ -56,7 +56,8 @@ const WITHOUT: [&str; 25] = [
     "worktrees",
 ];
 
-const PART: &str =
+/// What whoever answers in the bar is told of its part.
+pub(super) const PART: &str =
     "You are the assistant inside profold, a molecular viewer. The user types to you \
     in a small bar under the picture and watches the window do what you decide, so act with the \
     profold tools rather than explaining how it is done, and work only through them. You have no \
@@ -79,7 +80,7 @@ pub struct Setup {
     pub accounts: Accounts,
 }
 
-/// Why there is no answer.
+/// Why there is no answer, from Codex or from Claude.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Trouble {
     SignedOut,
@@ -91,6 +92,8 @@ pub enum Trouble {
     Busy,
     Offline,
     TooLong,
+    /// Claude Code has no login, or an old one.
+    ClaudeSignedOut,
     /// Codex stopped, and what it said last.
     Died(String),
     Other(String),
@@ -119,6 +122,10 @@ impl Trouble {
                 "ChatGPT could not be reached. Are you connected to the internet?".into()
             }
             Trouble::TooLong => "This chat has grown too long. Start a new one.".into(),
+            Trouble::ClaudeSignedOut => {
+                "Claude Code is signed out. Sign in to it in your browser, on Claude's own page."
+                    .into()
+            }
             Trouble::Died(said) if said.is_empty() => "Codex stopped unexpectedly.".into(),
             Trouble::Died(said) => format!("Codex stopped unexpectedly: {said}"),
             Trouble::Other(why) => why.clone(),
@@ -752,7 +759,7 @@ fn item(item: &Value, over: bool) -> Option<Event> {
 }
 
 /// A tool call in a few words.
-fn step(tool: &str, args: &Value) -> String {
+pub(super) fn step(tool: &str, args: &Value) -> String {
     match tool {
         "run_command" | "save_files" => {
             let all = args["commands"].as_array().into_iter().flatten();
