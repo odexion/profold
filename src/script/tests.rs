@@ -901,6 +901,8 @@ fn the_examples_in_the_docs_run() {
     let set = set_of(sample("4hhb.pdb.gz"));
     let mut ran = 0;
     for text in [REFERENCE, include_str!("../../README.md")] {
+        // Checked out on Windows, its lines end as they do there.
+        let text = text.replace("\r\n", "\n");
         for part in text.split("```python\n").skip(1) {
             let (script, _) = part.split_once("```").unwrap();
             play_in(&set, script).unwrap_or_else(|f| panic!("{f}\n{script}"));
