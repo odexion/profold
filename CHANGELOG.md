@@ -24,6 +24,8 @@
   are cut off at the foot.
 - **Opened by an agent**, profold no longer hands that agent's own settings to the
   Claude Code it starts, which kept it from being signed in to.
+- **On Windows, a command that takes long** is waited for, instead of the agent
+  being told after five seconds that profold hung up.
 
 ## 0.7.0 — 2026-12-24
 

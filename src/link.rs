@@ -448,7 +448,10 @@ impl Line {
         if hello["profold"].as_str().is_none() {
             bail!("refused");
         }
+        // Work takes as long as it takes. On Windows each handle to a socket
+        // has a limit of its own, and it is `lines` that is read.
         stream.set_read_timeout(None)?;
+        lines.get_ref().set_read_timeout(None)?;
         Ok(Line {
             stream,
             lines,
@@ -509,6 +512,22 @@ pub mod tests {
                 }
             })
         });
+    }
+
+    /// The limit on the greeting is not one on the work.
+    #[test]
+    fn a_slow_answer_is_waited_for() {
+        let dir = Scratch::new();
+        let inbox = Arc::new(Inbox::default());
+        let _listener = Listener::start(&dir.0, inbox.clone()).unwrap();
+        std::thread::spawn(move || {
+            let job = pollster::block_on(inbox.next());
+            std::thread::sleep(Duration::from_secs(6));
+            let _ = job.reply.send(json!({ "heard": job.ask }));
+        });
+        let line = connect(&dir.0, None).expect("a window is listening");
+        let said = line.ask(&json!("slow"), |_| ()).unwrap();
+        assert_eq!(said["heard"], "slow");
     }
 
     fn endpoint(dir: &Path) -> (PathBuf, Value) {
