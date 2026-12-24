@@ -864,7 +864,9 @@ impl Workspace {
                 div()
                     .flex_1()
                     .h_full()
-                    .window_control_area(gpui::WindowControlArea::Drag),
+                    .debug_selector(|| "window-drag".into())
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .when(cfg!(windows), |d| d.occlude()),
             )
             .child(self.layout_button(cx))
             .child(self.theme_button(cx))
@@ -1317,14 +1319,18 @@ fn window_buttons(window: &Window) -> Option<impl IntoElement> {
             .when(area != Area::Close, |d| {
                 d.hover(|s| s.bg(theme::border()).text_color(theme::ink()))
             })
-            .on_mouse_down(MouseButton::Left, swallow)
-            // Windows acts on these areas itself; Linux needs telling.
+            .debug_selector(move || id.into())
+            // Windows acts on these areas itself, but only on a press nothing
+            // here has taken, and the workspace behind takes one for focus.
+            .when(cfg!(windows), |d| d.occlude())
+            // Linux needs telling.
             .when(cfg!(target_os = "linux"), |d| {
-                d.on_click(move |_, window, _| match area {
-                    Area::Min => window.minimize_window(),
-                    Area::Max => window.zoom_window(),
-                    _ => window.remove_window(),
-                })
+                d.on_mouse_down(MouseButton::Left, swallow)
+                    .on_click(move |_, window, _| match area {
+                        Area::Min => window.minimize_window(),
+                        Area::Max => window.zoom_window(),
+                        _ => window.remove_window(),
+                    })
             })
             .child(glyph)
     };
@@ -1580,6 +1586,21 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| Workspace::new(window, cx));
         cx.run_until_parked();
         (view, cx)
+    }
+
+    /// Windows moves, sizes and closes the window itself, on the presses that
+    /// are left to it.
+    #[cfg(windows)]
+    #[gpui::test]
+    fn windows_gets_the_presses_on_its_title_bar(cx: &mut TestAppContext) {
+        let (_, cx) = open(cx);
+        for area in ["window-drag", "window-min", "window-max", "window-close"] {
+            let there = cx.debug_bounds(area).expect(area).center();
+            cx.simulate_mouse_move(there, None, Modifiers::none());
+            cx.simulate_mouse_down(there, MouseButton::Left, Modifiers::none());
+            let taken = cx.update(|window, _| window.default_prevented());
+            assert!(!taken, "{area}");
+        }
     }
 
     #[gpui::test]
