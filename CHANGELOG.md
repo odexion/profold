@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 — 2026-12-24
 
+### Scenes
 - **Scenes**: a short Python-style script says how the camera moves and what is
   shown, and plays in the view, with pause, scrubbing and your own view back at
   the end. *Film › Script a scene…* has an editor and four examples, one of them
@@ -12,8 +13,7 @@
 - **The camera** has a field of view apart from its distance, haze, and can go in
   among the atoms, in scripts.
 
-## 0.8.0 — 2026-12-24
-
+### Claude in the chat bar
 - **Claude answers in the chat bar**, as Codex does, instead of opening in a
   terminal: Claude Code as you installed it, on the login it has, with profold's
   tools and nothing else. It asks before it saves or replaces a file. Choose
