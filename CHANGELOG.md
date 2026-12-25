@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.2 — 2026-12-25
+
+- **On Windows, the window opens clear of the taskbar.** On a small screen its
+  bottom was behind it, with the chat bar.
+
 ## 0.9.1 — 2026-12-25
 
 - **On Windows, profold opens on a PC without Microsoft's Visual C++ runtime**,

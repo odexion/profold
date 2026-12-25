@@ -1,6 +1,6 @@
 [package]
 name = "profold"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 license = "MIT"
 description = "A molecular viewer for proteins, molecules, crystals and simulations, with structure prediction as a plugin"
@@ -61,9 +61,14 @@ raw-window-handle = "0.6"
 wayland-client = "0.31"
 
 # `profold --version` prints to the terminal it was run from, although a
-# release build has no console of its own.
+# release build has no console of its own. The screen beside the taskbar is asked
+# for too.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Console",
+] }
 
 # The icon in Explorer and the taskbar.
 [target.'cfg(windows)'.build-dependencies]

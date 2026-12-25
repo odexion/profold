@@ -48,6 +48,56 @@ use gpui::{
     WindowOptions,
 };
 
+/// The part of the main screen the taskbar leaves free. GPUI gives the whole
+/// screen, and centres a window behind the taskbar.
+#[cfg(windows)]
+fn beside_taskbar(cx: &App) -> Option<gpui::Size<gpui::Pixels>> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    };
+    let screen = cx.primary_display()?.bounds().size;
+    // SAFETY: plain calls, and `info` says its own size as Windows asks.
+    let info = unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let main = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if GetMonitorInfoW(main, &mut info) == 0 {
+            return None;
+        }
+        info
+    };
+    // Windows counts in the screen's own pixels and GPUI in scaled ones, so
+    // what is free is taken as a share of the whole.
+    let (whole, free) = (info.rcMonitor, info.rcWork);
+    let share = |free: i32, whole: i32| free as f32 / whole.max(1) as f32;
+    Some(size(
+        screen.width * share(free.right - free.left, whole.right - whole.left),
+        screen.height * share(free.bottom - free.top, whole.bottom - whole.top),
+    ))
+}
+
+/// A window of this size, or as much of it as fits, in the middle of the room.
+/// Windows places a new window from the corner of the free part of the screen,
+/// so the place is within that.
+#[cfg(any(windows, test))]
+fn fitted(
+    window: gpui::Size<gpui::Pixels>,
+    room: gpui::Size<gpui::Pixels>,
+) -> Bounds<gpui::Pixels> {
+    // For the frame Windows adds around it, and a little air.
+    const AIR: f32 = 24.;
+    let window = size(
+        window.width.min(room.width - px(AIR)),
+        window.height.min(room.height - px(AIR)),
+    );
+    let corner = point(
+        (room.width - window.width) / 2.,
+        (room.height - window.height) / 2.,
+    );
+    Bounds::new(corner, window)
+}
+
 fn main() {
     if std::env::args()
         .nth(1)
@@ -102,6 +152,8 @@ fn main() {
                 size(px(1180.), px(760.))
             };
             let bounds = Bounds::centered(None, window_size, cx);
+            #[cfg(windows)]
+            let bounds = beside_taskbar(cx).map_or(bounds, |room| fitted(window_size, room));
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -214,5 +266,23 @@ fn set_dock_icon() {
     let data = NSData::with_bytes(include_bytes!("../assets/icon.png"));
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_opens_clear_of_the_taskbar() {
+        // A 1280 by 780 screen with a taskbar 48 high.
+        let room = size(px(1280.), px(732.));
+        let small = fitted(size(px(1180.), px(760.)), room);
+        assert_eq!(small.size, size(px(1180.), px(708.)));
+        assert_eq!(small.origin, point(px(50.), px(12.)));
+        // Where there is room it keeps its size.
+        let large = fitted(size(px(1180.), px(760.)), size(px(1920.), px(1032.)));
+        assert_eq!(large.size, size(px(1180.), px(760.)));
+        assert_eq!(large.origin, point(px(370.), px(136.)));
     }
 }
